@@ -27,11 +27,13 @@ for _key in (
     "TWILIO_AUTH_TOKEN",
     "TWILIO_PHONE_NUMBER",
     "PUBLIC_BASE_URL",
+    "RENDER_EXTERNAL_URL",
     "TWILIO_VOICE_WEBHOOK_URL",
 ):
     os.environ.pop(_key, None)
 
 import santa_ai  # noqa: E402
+import voice_call  # noqa: E402
 from app import create_app, letter_view  # noqa: E402
 from db import (  # noqa: E402
     Database,
@@ -717,6 +719,44 @@ class SantaAppTestCase(unittest.TestCase):
         limited = client.get("/api/mailbox", query_string={"phone": US_PHONE})
         self.assertEqual(limited.status_code, 429)
         self.assertEqual(limited.get_json()["error"], "RATE_LIMITED")
+
+
+class VoiceCallPublicBaseUrlTests(unittest.TestCase):
+    """Unit tests for how Twilio webhook URLs pick their public base URL."""
+
+    def test_public_base_url_uses_public_base_url_when_set(self):
+        with mock.patch.dict(os.environ, {
+            "PUBLIC_BASE_URL": "https://santa.example.com/",
+            "RENDER_EXTERNAL_URL": "https://santas-post-office.onrender.com",
+        }):
+            self.assertEqual(voice_call.public_base_url(), "https://santa.example.com")
+            self.assertEqual(
+                voice_call.voice_url("tok123"),
+                "https://santa.example.com/api/twilio/voice?token=tok123",
+            )
+
+    def test_public_base_url_falls_back_to_render_external_url(self):
+        env = {k: v for k, v in os.environ.items() if k != "PUBLIC_BASE_URL"}
+        env["RENDER_EXTERNAL_URL"] = "https://santas-post-office.onrender.com/"
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertEqual(voice_call.public_base_url(), "https://santas-post-office.onrender.com")
+            self.assertEqual(
+                voice_call.voice_url("tok123"),
+                "https://santas-post-office.onrender.com/api/twilio/voice?token=tok123",
+            )
+            self.assertEqual(
+                voice_call.status_url("tok123"),
+                "https://santas-post-office.onrender.com/api/twilio/status?token=tok123",
+            )
+
+    def test_public_base_url_empty_without_either_env(self):
+        env = {
+            k: v for k, v in os.environ.items()
+            if k not in ("PUBLIC_BASE_URL", "RENDER_EXTERNAL_URL")
+        }
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertEqual(voice_call.public_base_url(), "")
+            self.assertEqual(voice_call.voice_url("tok123"), "")
 
 
 class SantaAiFallbackTests(unittest.TestCase):

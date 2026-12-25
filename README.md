@@ -83,7 +83,7 @@ Copy `.env.example` to `.env`. Every key is optional.
 | `PORT` | `5000` | Port for `python app.py`. |
 | `FLASK_DEBUG` | `false` | Flask debug mode (keep off in production). |
 | `DATABASE_PATH` | `./santa.db` | SQLite file location. |
-| `PUBLIC_BASE_URL` | *(empty)* | Public HTTPS URL of your deployment — **required for real Twilio calls** (used to build Twilio webhook URLs). |
+| `PUBLIC_BASE_URL` | *(empty)* | Public HTTPS URL of your deployment — used to build Twilio webhook URLs for real calls. On Render, `RENDER_EXTERNAL_URL` is used automatically when this is empty. |
 | `LETTER_DELAY_MIN_MINUTES` / `LETTER_DELAY_MAX_MINUTES` | `5` / `55` | Random delivery window for letter replies (capped at 60). |
 | `CALL_DELAY_MIN_MINUTES` / `CALL_DELAY_MAX_MINUTES` | `1` / `15` | Random window for Santa's call (capped at 60). |
 | `SCHEDULER_INTERVAL` | `15` | Scheduler tick in seconds. |
@@ -106,7 +106,7 @@ Copy `.env.example` to `.env`. Every key is optional.
 
 ## ☎️ Real phone calls with Twilio (optional)
 
-Without Twilio, "Santa's call" rings in the browser. With Twilio, Santa **really calls the parent's phone** within the hour, and Twilio fetches TwiML webhooks from this app to hold the spoken conversation (`language="en-US"`, `voice="Polly.Matthew"`).
+Without Twilio, "Santa's call" rings in the browser. With Twilio, Santa **really calls the parent's phone** within the hour, and Twilio fetches TwiML webhooks from this app to hold the spoken conversation (`language="en-US"`, `voice="Polly.Matthew"`). When Twilio is configured, the real phone call is the primary experience — the in-browser microphone simulator is hidden and only offered as a fallback if a real call cannot be placed.
 
 1. **Create a Twilio account** and buy a voice-capable phone number (trial accounts can only call *verified* numbers — verify your own number under *Verified Caller IDs* first).
 2. **Expose this app over HTTPS**
@@ -120,7 +120,7 @@ Without Twilio, "Santa's call" rings in the browser. With Twilio, Santa **really
    TWILIO_PHONE_NUMBER=+15551234567
    TWILIO_VOICE=Polly.Matthew
    ```
-4. **How the call flows** (nothing else to configure — the URLs are built from `PUBLIC_BASE_URL`):
+4. **How the call flows** (nothing else to configure — the URLs are built from `PUBLIC_BASE_URL`, or from Render's `RENDER_EXTERNAL_URL` when `PUBLIC_BASE_URL` is empty):
    - When a call request becomes due, the app places the call via `POST https://api.twilio.com/2010-04-01/Accounts/{SID}/Calls.json` with `Url = {PUBLIC_BASE_URL}/api/twilio/voice?token=<random call token>` and `StatusCallback = …/api/twilio/status?token=…`.
    - When the child answers, Twilio requests **`POST/GET /api/twilio/voice`** → the app greets the child by name using their letter → `<Gather input="speech" language="en-US">`.
    - Twilio posts the child's speech to **`POST /api/twilio/gather`** → `santa_ai.chat_reply` (OpenAI if configured, otherwise the built-in Santa) → `<Say>` + next `<Gather>`; a goodbye ends with `<Hangup/>`.
@@ -155,7 +155,7 @@ The app is a standard WSGI Flask app. SQLite needs a persistent disk, and the sc
 **Render (easiest)**
 1. Push this folder to a GitHub repository.
 2. Render → *New* → *Blueprint* → pick the repo (or create a Web Service manually and use the start command from `Procfile`).
-3. Add environment variables in the Render dashboard (`PUBLIC_BASE_URL`, optionally OpenAI/Twilio keys).
+3. Add environment variables in the Render dashboard (OpenAI/Twilio keys). `PUBLIC_BASE_URL` is optional on Render — `RENDER_EXTERNAL_URL` is used automatically when it is empty.
 4. Note: Render's free tier has an **ephemeral filesystem** — letters reset on redeploy/restart. Attach a persistent disk (paid) and set `DATABASE_PATH` to a path on it (e.g. `/var/data/santa.db`) to keep letters.
 
 **Railway / Fly.io / any VPS**

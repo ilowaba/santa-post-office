@@ -40,7 +40,9 @@ def voice_name() -> str:
 
 
 def public_base_url() -> str:
-    return _env("PUBLIC_BASE_URL").rstrip("/")
+    # PUBLIC_BASE_URL wins when set; otherwise use Render's built-in URL so a
+    # Render deployment can place real Twilio calls with no extra config.
+    return (_env("PUBLIC_BASE_URL") or _env("RENDER_EXTERNAL_URL")).rstrip("/")
 
 
 def _webhook_base_for(token: str, path: str) -> str:
@@ -87,7 +89,7 @@ def place_call(to_e164: str, token: str) -> dict:
         return {
             "ok": False,
             "sid": None,
-            "error": "PUBLIC_BASE_URL (or TWILIO_VOICE_WEBHOOK_URL) is not set, so Twilio cannot reach the voice webhook.",
+            "error": "PUBLIC_BASE_URL / RENDER_EXTERNAL_URL (or TWILIO_VOICE_WEBHOOK_URL) is not set, so Twilio cannot reach the voice webhook.",
         }
 
     sid = _env("TWILIO_ACCOUNT_SID")

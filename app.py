@@ -211,6 +211,7 @@ def letter_view(letter: dict) -> dict:
         "reply_text": letter["reply_text"] if (is_letter and status in ("delivered", "completed")) else None,
         "demo": bool(letter["demo"]),
         "call_ready": (not is_letter) and status == "delivered",
+        "call_placed": (not is_letter) and bool(letter.get("call_sid")),
         "call_completed": (not is_letter) and status == "completed",
         "call_error": _friendly_call_error(letter.get("call_error")) if not is_letter else None,
     }

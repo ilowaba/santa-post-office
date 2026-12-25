@@ -98,6 +98,7 @@
   const state = {
     health: null,
     demoEnabled: true,
+    twilioConfigured: false,
     phone: localStorage.getItem('santa_phone') || '',
     currentTab: 'write',
     mailbox: null,
@@ -163,6 +164,9 @@
     letterList: $('letterList'),
     mailboxEmpty: $('mailboxEmpty'),
     // calls tab
+    callLead: $('callLead'),
+    callTipsPhone: $('callTipsPhone'),
+    callTipsBrowser: $('callTipsBrowser'),
     callForm: $('callForm'),
     callPhone: $('callPhone'),
     callError: $('callError'),
@@ -289,10 +293,32 @@
     try {
       state.health = await api('/api/health');
       state.demoEnabled = !!state.health.demo_enabled;
+      state.twilioConfigured = !!state.health.twilio_configured;
     } catch (_err) {
       state.demoEnabled = true;
     }
     el.demoToggleWrap.hidden = !state.demoEnabled;
+    applyCallModeCopy();
+  }
+
+  // Copy in the "Santa's Call" tab follows the active call mode: a real phone
+  // call when Twilio is configured, otherwise the in-browser call simulator.
+  function applyCallModeCopy() {
+    const real = state.twilioConfigured;
+    if (el.callLead) {
+      el.callLead.textContent = real
+        ? 'When Santa calls, your phone rings! Answer and talk with Santa in real time about your letter.'
+        : 'When Santa calls, the phone rings right here! Answer and chat with Santa in real time about your letter.';
+    }
+    if (el.callTipsPhone) el.callTipsPhone.hidden = !real;
+    if (el.callTipsBrowser) el.callTipsBrowser.hidden = real;
+  }
+
+  // Real phone calls (Twilio) are the primary experience. The in-browser
+  // simulator is used only when Twilio is not configured, or as a fallback
+  // when a real call could not be placed.
+  function usesRealPhoneCall(letter) {
+    return state.twilioConfigured && !(letter && letter.call_error);
   }
 
   // -------------------------------- snow ---------------------------------
@@ -440,11 +466,20 @@
     const letter = res.letter;
     const isLetter = letter.delivery_type === 'letter';
     const deliveredNow = letter.status === 'delivered';
+    const realCallNow = !isLetter && deliveredNow && usesRealPhoneCall(letter);
 
-    el.successTitle.textContent = isLetter
-      ? (deliveredNow ? "Santa's reply is already here!" : 'Your letter is on its way!')
-      : (deliveredNow ? "Santa's call is ready!" : 'Your call request is on its way!');
-    el.successMessage.textContent = res.message;
+    if (realCallNow) {
+      el.successTitle.textContent = 'Santa is calling your real phone now!';
+      el.successMessage.textContent = 'Pick up your phone and talk with Santa! Follow your call status in Santa\'s Call.';
+    } else if (!isLetter && deliveredNow && state.twilioConfigured && letter.call_error) {
+      el.successTitle.textContent = "Santa's call couldn't connect";
+      el.successMessage.textContent = letter.call_error;
+    } else {
+      el.successTitle.textContent = isLetter
+        ? (deliveredNow ? "Santa's reply is already here!" : 'Your letter is on its way!')
+        : (deliveredNow ? "Santa's call is ready!" : 'Your call request is on its way!');
+      el.successMessage.textContent = res.message;
+    }
 
     el.successDetails.replaceChildren();
     el.successDetails.append(
@@ -477,7 +512,18 @@
       }
       el.successActions.append(h('button', { type: 'button', class: 'btn btn-ghost', onclick: writeAnother }, '✍️ Write Another Letter'));
     } else {
-      if (deliveredNow) {
+      if (deliveredNow && state.twilioConfigured) {
+        el.successActions.append(
+          h('button', {
+            type: 'button', class: 'btn btn-primary',
+            onclick: () => { closeModal('successModal'); switchTab('call'); loadCallList(state.phone, { silent: true }); },
+          }, '📞 View Call Status'),
+          h('button', {
+            type: 'button', class: 'btn btn-ghost',
+            onclick: () => { closeModal('successModal'); switchTab('mailbox'); loadMailbox(state.phone, { silent: true }); },
+          }, "📮 Go to Santa's Mailbox")
+        );
+      } else if (deliveredNow) {
         el.successActions.append(h('button', {
           type: 'button', class: 'btn btn-primary',
           onclick: async () => {
@@ -523,7 +569,11 @@
       return '💌 Delivered';
     }
     if (letter.status === 'scheduled') return '⏳ Call scheduled';
-    if (letter.status === 'delivered') return '📞 Ringing now';
+    if (letter.status === 'delivered') {
+      if (state.twilioConfigured && !letter.call_error) return '📞 Calling your phone';
+      if (state.twilioConfigured && letter.call_error) return '⚠️ Call not connected';
+      return '📞 Ringing now';
+    }
     return '✅ Call completed';
   }
 
@@ -535,6 +585,8 @@
       if (oldStatus === 'scheduled' && letter.status === 'delivered') {
         if (letter.delivery_type === 'letter') {
           toast(`💌 A handwritten reply from Santa just arrived for ${letter.child_name}!`, 'success');
+        } else if (usesRealPhoneCall(letter)) {
+          toast(`📞 Santa is calling ${letter.child_name}'s phone right now! Pick up the phone!`, 'info');
         } else {
           toast(`📞 Santa is calling ${letter.child_name} right now! Answer in Santa's Call.`, 'info');
         }
@@ -604,23 +656,41 @@
         onclick: (e) => { e.stopPropagation(); openLetterModal(letter); },
       }, "💌 Open Santa's Reply"));
     } else if (!isLetter && letter.status === 'scheduled') {
+      card.append(h('p', {
+        class: 'letter-item-status',
+        text: state.twilioConfigured
+          ? '⏳ Scheduled — Santa will call your phone within 1 hour.'
+          : '⏳ Scheduled — Santa will call you right here in your browser within 1 hour.',
+      }));
       card.append(buildCountdownBox(letter, 'call'));
       if (state.demoEnabled) {
         actions.append(h('button', {
           type: 'button', class: 'btn btn-primary btn-sm',
           onclick: () => deliverNow(letter, phone),
-        }, '⚡ Ring now (demo)'));
+        }, state.twilioConfigured ? '⚡ Call now (demo)' : '⚡ Ring now (demo)'));
       }
-    } else if (!isLetter && letter.status === 'delivered') {
+    } else if (!isLetter && letter.status === 'delivered' && usesRealPhoneCall(letter)) {
       card.append(h('p', {
         class: 'letter-item-status',
-        text: '📞 Santa is calling you right now! Answer right here in your browser.',
+        text: '📞 Calling your phone now — Santa is ringing your phone! Pick up to talk with Santa.',
+      }));
+      actions.append(h('button', {
+        type: 'button', class: 'btn btn-ghost btn-sm',
+        onclick: () => { toast('Checking your call status…', 'info'); loadCallList(phone, { silent: true }); },
+      }, '🔄 Refresh status'));
+    } else if (!isLetter && letter.status === 'delivered') {
+      const failed = !!letter.call_error;
+      card.append(h('p', {
+        class: 'letter-item-status',
+        text: failed
+          ? "📞 Santa tried to call your phone, but the call couldn't connect. You can still answer right here in your browser."
+          : '📞 Santa is calling you right now! Answer right here in your browser.',
       }));
       if (letter.call_error) card.append(h('p', { class: 'call-error-note', text: letter.call_error }));
       actions.append(h('button', {
         type: 'button', class: 'btn btn-primary',
         onclick: () => answerFromCard(letter, phone),
-      }, '📞 Answer Now'));
+      }, failed ? '📞 Answer in browser instead' : '📞 Answer Now'));
     } else if (!isLetter && letter.status === 'completed') {
       card.append(h('p', { class: 'letter-item-status', text: '✅ Call completed — you talked with Santa! 🎄' }));
       actions.append(h('button', {
@@ -636,11 +706,20 @@
   async function deliverNow(letter, phone) {
     try {
       const res = await api(`/api/letters/${letter.id}/deliver-now`, { method: 'POST', body: { phone } });
-      toast(res.message, 'success');
       if (res.letter.delivery_type === 'letter') {
+        toast(res.message, 'success');
         if (state.currentTab === 'mailbox') await loadMailbox(phone, { silent: true });
         openLetterModal(res.letter);
+      } else if (res.letter.status === 'delivered' && usesRealPhoneCall(res.letter)) {
+        await loadCallList(phone, { silent: true });
+        switchTab('call');
+        toast('📞 Santa is calling your real phone now! Pick up your phone.', 'success');
       } else {
+        if (res.letter.status === 'delivered' && res.letter.call_error) {
+          toast(res.letter.call_error, 'error');
+        } else {
+          toast(res.message, 'success');
+        }
         state.autoRung.add(res.letter.id);
         await loadCallList(phone, { silent: true });
         switchTab('call');
@@ -676,7 +755,9 @@
       state.mailbox = data;
       state.mailboxPhone = phone;
       state.demoEnabled = !!data.demo_enabled;
+      if (typeof data.twilio_configured === 'boolean') state.twilioConfigured = data.twilio_configured;
       el.demoToggleWrap.hidden = !state.demoEnabled;
+      applyCallModeCopy();
       savePhone(phone);
       notifyTransitions(previous, data.letters);
       renderMailbox();
@@ -705,7 +786,9 @@
   function scheduleMailboxPoll() {
     if (state.mailboxPoll) clearInterval(state.mailboxPoll);
     state.mailboxPoll = null;
-    const hasScheduled = !!(state.mailbox && state.mailbox.letters.some((l) => l.status === 'scheduled'));
+    const hasScheduled = !!(state.mailbox && state.mailbox.letters.some((l) => (
+      l.status === 'scheduled' || (state.twilioConfigured && l.delivery_type === 'call' && l.status === 'delivered')
+    )));
     if (!hasScheduled) return;
     state.mailboxPoll = setInterval(() => {
       if (document.visibilityState !== 'visible') return;
@@ -736,13 +819,15 @@
       state.callLetters = nextLetters;
       state.callUsedToday = data.call_used_today;
       state.demoEnabled = !!data.demo_enabled;
+      if (typeof data.twilio_configured === 'boolean') state.twilioConfigured = data.twilio_configured;
       el.demoToggleWrap.hidden = !state.demoEnabled;
+      applyCallModeCopy();
       savePhone(phone);
       notifyTransitions(previous, nextLetters);
       renderCallList();
       scheduleCallPoll();
 
-      if (state.currentTab === 'call' && state.call.phase === 'idle') {
+      if (state.currentTab === 'call' && state.call.phase === 'idle' && !state.twilioConfigured) {
         const ringing = nextLetters.find((l) => l.status === 'delivered');
         if (ringing && !state.autoRung.has(ringing.id)) {
           state.autoRung.add(ringing.id);
@@ -774,7 +859,9 @@
   function scheduleCallPoll() {
     if (state.callPoll) clearInterval(state.callPoll);
     state.callPoll = null;
-    const hasScheduled = state.callLetters.some((l) => l.status === 'scheduled');
+    const hasScheduled = state.callLetters.some((l) => (
+      l.status === 'scheduled' || (state.twilioConfigured && l.status === 'delivered')
+    ));
     if (!hasScheduled) return;
     state.callPoll = setInterval(() => {
       if (document.visibilityState !== 'visible') return;
@@ -1234,6 +1321,8 @@
 
   function startIncomingCall(letter, phone) {
     if (!letter || letter.status !== 'delivered') return;
+    // With Twilio configured, the real phone rings instead of the browser.
+    if (usesRealPhoneCall(letter)) return;
     if (state.call.phase === 'ringing' || state.call.phase === 'talking') return;
     cleanupCallResources();
     state.call.letter = letter;

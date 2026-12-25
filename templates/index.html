@@ -190,7 +190,7 @@
       <section class="tab-panel" id="tab-call" role="tabpanel" aria-labelledby="tabBtnCall" hidden>
         <div class="card call-card">
           <h2 class="card-title"><span aria-hidden="true">📞</span> Santa's Call</h2>
-          <p class="card-lead">When Santa calls, the phone rings right here! Answer and chat with Santa in real time about your letter.</p>
+          <p class="card-lead" id="callLead">When Santa calls, your phone rings! Answer and talk with Santa in real time about your letter.</p>
 
           <form id="callForm" class="lookup-form" novalidate>
             <label class="sr-only" for="callPhone">Phone number</label>
@@ -213,7 +213,13 @@
 
           <div class="call-tips">
             <h3><span aria-hidden="true">💡</span> How the call works</h3>
-            <ul>
+            <ul id="callTipsPhone">
+              <li><span aria-hidden="true">📱</span> When it's call time, Santa calls your phone—just like a real phone call!</li>
+              <li><span aria-hidden="true">💬</span> Answer your phone and talk with Santa about the letter you wrote.</li>
+              <li><span aria-hidden="true">⏱️</span> Calls arrive within the hour—watch the countdown here in Santa's Call.</li>
+              <li><span aria-hidden="true">📵</span> Only one call per phone number per day—Santa is extra busy getting gifts ready!</li>
+            </ul>
+            <ul id="callTipsBrowser" hidden>
               <li><span aria-hidden="true">💬</span> When you answer, Santa talks with you about the letter you wrote.</li>
               <li><span aria-hidden="true">🎤</span> Tap <strong>Start Talking</strong> to speak with your voice (Chrome, Edge, and Safari work best)—or just type what you want to say.</li>
               <li><span aria-hidden="true">🔈</span> Santa's voice is read aloud, so turn your volume up!</li>
