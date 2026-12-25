@@ -54,6 +54,12 @@ class DailyCallLimitError(Exception):
     """Raised when a phone number already used its one Santa call for today."""
 
 
+DAILY_CALL_LIMIT_MESSAGE = (
+    "Santa is extra busy getting gifts ready—only 1 phone call per day is available! "
+    "Please try again tomorrow, or choose a letter reply instead."
+)
+
+
 class PhoneValidationError(ValueError):
     """Raised when a phone number cannot be normalised."""
 
@@ -266,14 +272,23 @@ class Database:
         return [dict(r) for r in rows]
 
     def count_calls_today(self, phone: str, now: datetime) -> int:
+        """Count today's real (non-demo) Santa calls for this phone number.
+
+        Demo-mode calls are unlimited and never consume the real daily call.
+        """
         start, end = kst_day_bounds_utc(now)
         with self.reader() as conn:
             row = conn.execute(
                 "SELECT COUNT(*) AS n FROM letters "
-                "WHERE phone = ? AND delivery_type = 'call' AND created_at >= ? AND created_at < ?",
+                "WHERE phone = ? AND delivery_type = 'call' AND demo = 0 "
+                "AND created_at >= ? AND created_at < ?",
                 (phone, start, end),
             ).fetchone()
         return int(row["n"])
+
+    def has_call_today(self, phone: str, now: datetime) -> bool:
+        """True if this phone number already used its real Santa call today."""
+        return self.count_calls_today(phone, now) > 0
 
     def create_letter(
         self,
@@ -295,18 +310,17 @@ class Database:
         scheduled_at = to_iso(now + timedelta(seconds=max(0, int(delay_seconds))))
 
         with self.writer() as conn:
-            if delivery_type == "call":
+            # Demo-mode calls are unlimited: they neither block each other nor
+            # consume the real one-call-per-day allowance.
+            if delivery_type == "call" and not demo:
                 start, end = kst_day_bounds_utc(now)
                 row = conn.execute(
                     "SELECT COUNT(*) AS n FROM letters WHERE phone = ? AND delivery_type = 'call' "
-                    "AND created_at >= ? AND created_at < ?",
+                    "AND demo = 0 AND created_at >= ? AND created_at < ?",
                     (phone, start, end),
                 ).fetchone()
                 if int(row["n"]) > 0:
-                    raise DailyCallLimitError(
-                        "Santa is extra busy getting gifts ready—only 1 phone call per day is available! "
-                        "Please try again tomorrow, or choose a letter reply instead."
-                    )
+                    raise DailyCallLimitError(DAILY_CALL_LIMIT_MESSAGE)
             cur = conn.execute(
                 "INSERT INTO letters (child_name, age, phone, phone_e164, letter_text, delivery_type, "
                 "status, scheduled_at, call_token, demo, created_at, updated_at) "

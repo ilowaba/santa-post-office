@@ -26,6 +26,7 @@ from flask import Flask, current_app, jsonify, render_template, request, Respons
 import santa_ai
 import voice_call
 from db import (
+    DAILY_CALL_LIMIT_MESSAGE,
     DailyCallLimitError,
     Database,
     PhoneValidationError,
@@ -380,6 +381,11 @@ def register_routes(flask_app: Flask) -> None:
 
         delay_seconds = pick_delay_seconds(delivery_type, demo)
         call_token = secrets.token_urlsafe(24) if delivery_type == "call" else None
+
+        # Demo-mode calls are unlimited; the daily limit applies to real calls only.
+        # Database.create_letter re-checks atomically inside its write transaction.
+        if delivery_type == "call" and not demo and get_db().has_call_today(phone, utcnow()):
+            return error_response(429, "DAILY_CALL_LIMIT", DAILY_CALL_LIMIT_MESSAGE)
 
         try:
             letter = get_db().create_letter(

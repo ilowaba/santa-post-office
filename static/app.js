@@ -109,6 +109,7 @@
     callPoll: null,
     autoRung: new Set(),
     lastDeadlineFire: 0,
+    phoneCallUsedToday: false,
     call: {
       phase: 'idle', // idle | ringing | talking | ended
       letter: null,
@@ -147,6 +148,7 @@
     choiceLetterCard: $('choiceLetterCard'),
     choiceCallCard: $('choiceCallCard'),
     callUsedWarning: $('callUsedWarning'),
+    callLimitNotice: $('callLimitNotice'),
     demoToggleWrap: $('demoToggleWrap'),
     demoToggle: $('demoToggle'),
     formError: $('formError'),
@@ -406,6 +408,18 @@
     el.choiceCallCard.classList.toggle('is-selected', value === 'call');
   }
 
+  // Demo / test mode is exempt from the 1-call-per-day limit.
+  function demoModeOn() {
+    return !!(state.demoEnabled && el.demoToggle && el.demoToggle.checked);
+  }
+
+  function applyCallUsedWarning(callUsedToday) {
+    state.phoneCallUsedToday = !!callUsedToday;
+    const demo = demoModeOn();
+    el.callUsedWarning.hidden = !state.phoneCallUsedToday || demo;
+    if (el.callLimitNotice) el.callLimitNotice.hidden = demo;
+  }
+
   let phoneCheckTimer = null;
   function schedulePhoneCheck() {
     clearTimeout(phoneCheckTimer);
@@ -413,14 +427,14 @@
       const raw = el.writePhone.value.trim();
       const digits = raw.replace(/\D/g, '');
       if (digits.length < 8) {
-        el.callUsedWarning.hidden = true;
+        applyCallUsedWarning(false);
         return;
       }
       try {
         const data = await api(`/api/mailbox?phone=${encodeURIComponent(raw)}`);
-        el.callUsedWarning.hidden = !data.call_used_today;
+        applyCallUsedWarning(data.call_used_today);
       } catch (_err) {
-        el.callUsedWarning.hidden = true;
+        applyCallUsedWarning(false);
       }
     }, 600);
   }
@@ -451,7 +465,7 @@
       showSuccessModal(res);
     } catch (err) {
       showFormError(err.message);
-      if (err.code === 'DAILY_CALL_LIMIT') el.callUsedWarning.hidden = false;
+      if (err.code === 'DAILY_CALL_LIMIT') applyCallUsedWarning(true);
       el.formError.scrollIntoView({ behavior: 'smooth', block: 'center' });
     } finally {
       setSending(false);
@@ -1498,6 +1512,7 @@
       radio.addEventListener('change', updateChoiceCards);
     });
     el.writePhone.addEventListener('input', schedulePhoneCheck);
+    el.demoToggle.addEventListener('change', () => applyCallUsedWarning(state.phoneCallUsedToday));
     updateLetterCount();
     updateChoiceCards();
 

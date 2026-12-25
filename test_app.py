@@ -389,6 +389,33 @@ class SantaAppTestCase(unittest.TestCase):
         self.assertTrue(mailbox["call_used_today"])
         self.assertEqual(len(mailbox["letters"]), 2)
 
+    def test_demo_calls_are_unlimited_and_do_not_consume_daily_limit(self):
+        # Demo / test mode: many calls on the same day for the same number succeed.
+        for i in range(3):
+            res = self.post_letter(delivery_type="call", demo=True, child_name=f"Demo {i}")
+            self.assertEqual(res.status_code, 201, res.get_data(as_text=True))
+            self.assertTrue(res.get_json()["demo_applied"])
+        mailbox = self.client.get("/api/mailbox", query_string={"phone": US_PHONE}).get_json()
+        self.assertEqual(len(mailbox["letters"]), 3)
+        self.assertFalse(mailbox["call_used_today"])
+
+        # Demo calls do not consume the real daily call: the first real call succeeds...
+        real = self.post_letter(delivery_type="call")
+        self.assertEqual(real.status_code, 201)
+        mailbox = self.client.get("/api/mailbox", query_string={"phone": US_PHONE}).get_json()
+        self.assertTrue(mailbox["call_used_today"])
+
+        # ...demo calls stay unlimited even after the real call was used...
+        res = self.post_letter(delivery_type="call", demo=True, child_name="Demo after real")
+        self.assertEqual(res.status_code, 201)
+
+        # ...and a second real (non-demo) call on the same day is still limited.
+        second_real = self.post_letter(delivery_type="call", child_name="Real again")
+        self.assertEqual(second_real.status_code, 429)
+        body = second_real.get_json()
+        self.assertEqual(body["error"], "DAILY_CALL_LIMIT")
+        self.assertIn("only 1 phone call per day", body["message"])
+
     def test_daily_call_limit_resets_after_the_day_changes(self):
         first = self.post_letter(delivery_type="call").get_json()["letter"]
         with self.db.writer() as conn:
@@ -479,7 +506,8 @@ class SantaAppTestCase(unittest.TestCase):
         mailbox = self.client.get("/api/mailbox", query_string={"phone": US_PHONE}).get_json()
         self.assertEqual(mailbox["letters"][0]["status"], "completed")
         self.assertTrue(mailbox["letters"][0]["call_completed"])
-        self.assertTrue(mailbox["call_used_today"])
+        # A demo-mode call does not consume the real 1-call-per-day allowance.
+        self.assertFalse(mailbox["call_used_today"])
 
     def test_call_and_chat_guards(self):
         # A scheduled call cannot be started or chatted with yet.
