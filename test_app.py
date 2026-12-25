@@ -34,11 +34,12 @@ for _key in (
 
 import santa_ai  # noqa: E402
 import voice_call  # noqa: E402
-from app import create_app, letter_view  # noqa: E402
+from app import create_app, default_database_path, letter_view  # noqa: E402
 from db import (  # noqa: E402
     Database,
     PhoneValidationError,
     from_iso,
+    journal_mode,
     normalize_phone,
     to_iso,
     utcnow,
@@ -119,6 +120,13 @@ class SantaAppTestCase(unittest.TestCase):
         self.assertIn("/static/app.js", html)
         self.assertIn("/static/style.css", html)
         self.assertIn("lang=\"en\"", html)
+
+    def test_database_init_uses_delete_journal_mode_by_default(self):
+        with self.db.reader() as conn:
+            mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+        self.assertEqual(mode.lower(), "delete")
+        self.assertFalse(os.path.exists(self.db_path + "-wal"))
+        self.assertFalse(os.path.exists(self.db_path + "-shm"))
 
     def test_health_endpoint(self):
         res = self.client.get("/api/health")
@@ -757,6 +765,58 @@ class VoiceCallPublicBaseUrlTests(unittest.TestCase):
         with mock.patch.dict(os.environ, env, clear=True):
             self.assertEqual(voice_call.public_base_url(), "")
             self.assertEqual(voice_call.voice_url("tok123"), "")
+
+
+class DatabaseConfigTests(unittest.TestCase):
+    """Defaults that keep SQLite healthy on Render's container filesystem."""
+
+    def _env_without(self, *keys, **extra):
+        env = {k: v for k, v in os.environ.items() if k not in keys}
+        env.update(extra)
+        return env
+
+    def test_journal_mode_defaults_to_delete(self):
+        with mock.patch.dict(os.environ, self._env_without("SQLITE_JOURNAL_MODE"), clear=True):
+            self.assertEqual(journal_mode(), "DELETE")
+
+    def test_journal_mode_can_be_overridden(self):
+        with mock.patch.dict(os.environ, self._env_without("SQLITE_JOURNAL_MODE", SQLITE_JOURNAL_MODE="truncate"), clear=True):
+            self.assertEqual(journal_mode(), "TRUNCATE")
+        with mock.patch.dict(os.environ, self._env_without("SQLITE_JOURNAL_MODE", SQLITE_JOURNAL_MODE="not-a-mode"), clear=True):
+            self.assertEqual(journal_mode(), "DELETE")
+
+    def test_render_defaults_database_path_to_tmp(self):
+        with mock.patch.dict(os.environ, self._env_without("DATABASE_PATH", RENDER="true"), clear=True):
+            self.assertEqual(default_database_path(), "/tmp/santa.db")
+
+    def test_render_respects_explicit_database_path(self):
+        with mock.patch.dict(
+            os.environ,
+            self._env_without("DATABASE_PATH", RENDER="true", DATABASE_PATH="/var/data/santa.db"),
+            clear=True,
+        ):
+            self.assertEqual(default_database_path(), "/var/data/santa.db")
+
+    def test_local_default_database_path_is_project_dir(self):
+        from app import BASE_DIR
+
+        with mock.patch.dict(os.environ, self._env_without("DATABASE_PATH", "RENDER"), clear=True):
+            self.assertEqual(default_database_path(), os.path.join(BASE_DIR, "santa.db"))
+
+    def test_init_switches_existing_wal_database_to_delete(self):
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = os.path.join(tmpdir, "legacy.db")
+            conn = sqlite3.connect(path)
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.close()
+            with mock.patch.dict(os.environ, self._env_without("SQLITE_JOURNAL_MODE"), clear=True):
+                db = Database(path)
+                db.init()
+            with db.reader() as conn:
+                mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+            self.assertEqual(mode.lower(), "delete")
 
 
 class SantaAiFallbackTests(unittest.TestCase):

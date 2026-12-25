@@ -82,9 +82,24 @@ def _env_float(name: str, default: float) -> float:
         return default
 
 
+def default_database_path() -> str:
+    """Where the SQLite database file lives by default.
+
+    An explicit DATABASE_PATH always wins. On Render (RENDER env var set) the
+    app directory sits on a container overlay filesystem, so default to the
+    writable /tmp instead.
+    """
+    explicit = (os.environ.get("DATABASE_PATH") or "").strip()
+    if explicit:
+        return explicit
+    if _env_bool("RENDER", False):
+        return "/tmp/santa.db"
+    return os.path.join(BASE_DIR, "santa.db")
+
+
 def build_default_config() -> dict:
     return {
-        "DATABASE_PATH": os.environ.get("DATABASE_PATH") or os.path.join(BASE_DIR, "santa.db"),
+        "DATABASE_PATH": default_database_path(),
         "DEMO_ENABLED": _env_bool("DEMO_MODE", True),
         "LETTER_DELAY_MIN_MINUTES": _env_float("LETTER_DELAY_MIN_MINUTES", 5),
         "LETTER_DELAY_MAX_MINUTES": _env_float("LETTER_DELAY_MAX_MINUTES", 55),

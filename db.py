@@ -33,6 +33,23 @@ def day_timezone():
         return timezone.utc
 
 
+DEFAULT_JOURNAL_MODE = "DELETE"
+_VALID_JOURNAL_MODES = ("DELETE", "TRUNCATE", "PERSIST", "MEMORY", "WAL", "OFF")
+
+
+def journal_mode() -> str:
+    """SQLite journal mode applied when the database is initialised.
+
+    Defaults to ``DELETE`` so SQLite does not create mmap-backed ``-shm`` /
+    ``-wal`` files, which fail with ``disk I/O error`` on container overlay
+    filesystems such as Render's. Override with SQLITE_JOURNAL_MODE if needed.
+    """
+    name = (os.environ.get("SQLITE_JOURNAL_MODE") or DEFAULT_JOURNAL_MODE).strip().upper()
+    if name not in _VALID_JOURNAL_MODES:
+        return DEFAULT_JOURNAL_MODE
+    return name
+
+
 class DailyCallLimitError(Exception):
     """Raised when a phone number already used its one Santa call for today."""
 
@@ -213,7 +230,7 @@ class Database:
         conn = self.connect()
         try:
             try:
-                conn.execute("PRAGMA journal_mode = WAL")
+                conn.execute(f"PRAGMA journal_mode = {journal_mode()}")
             except sqlite3.DatabaseError:
                 pass
             conn.executescript(SCHEMA)
