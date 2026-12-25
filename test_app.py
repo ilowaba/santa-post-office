@@ -1,0 +1,821 @@
+"""Automated tests for Santa's Post Office.
+
+Run with:
+    python3 -m unittest -v test_app.py
+or
+    python3 -m unittest discover -v
+"""
+import json
+import os
+import tempfile
+import unittest
+import urllib.error
+from datetime import timedelta
+from unittest import mock
+
+# Configure the environment BEFORE importing app (the module creates a default
+# Flask app at import time). Tests must never start the background scheduler.
+os.environ["DISABLE_SCHEDULER"] = "1"
+os.environ["RATE_LIMIT_ENABLED"] = "0"
+os.environ["SANTA_TESTING"] = "1"
+os.environ["DATABASE_PATH"] = os.path.join(
+    tempfile.mkdtemp(prefix="santa-import-"), "import.db"
+)
+for _key in (
+    "OPENAI_API_KEY",
+    "TWILIO_ACCOUNT_SID",
+    "TWILIO_AUTH_TOKEN",
+    "TWILIO_PHONE_NUMBER",
+    "PUBLIC_BASE_URL",
+    "TWILIO_VOICE_WEBHOOK_URL",
+):
+    os.environ.pop(_key, None)
+
+import santa_ai  # noqa: E402
+from app import create_app, letter_view  # noqa: E402
+from db import (  # noqa: E402
+    Database,
+    PhoneValidationError,
+    from_iso,
+    normalize_phone,
+    to_iso,
+    utcnow,
+)
+from scheduler import process_due_letters  # noqa: E402
+
+US_PHONE = "555-010-1234"
+GOOD_LETTER = (
+    "Dear Santa, I have been really good this year. I would love a red bicycle "
+    "for Christmas! I helped my mom set the table and I shared my toys with my "
+    "little brother. How is Rudolph? Say hello to the elves for me!"
+)
+
+
+def make_payload(**overrides):
+    payload = {
+        "child_name": "Emma",
+        "age": "7",
+        "phone": US_PHONE,
+        "letter_text": GOOD_LETTER,
+        "delivery_type": "letter",
+        "demo": False,
+    }
+    payload.update(overrides)
+    return payload
+
+
+class SantaAppTestCase(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.db_path = os.path.join(self.tmpdir.name, "test.db")
+        self.app = create_app({
+            "TESTING": True,
+            "DATABASE_PATH": self.db_path,
+            "DISABLE_SCHEDULER": True,
+            "DEMO_ENABLED": True,
+            "RATE_LIMIT_ENABLED": False,
+            "LETTER_DELAY_MIN_MINUTES": 10,
+            "LETTER_DELAY_MAX_MINUTES": 10,
+            "CALL_DELAY_MIN_MINUTES": 10,
+            "CALL_DELAY_MAX_MINUTES": 10,
+        })
+        self.client = self.app.test_client()
+        self.db: Database = self.app.extensions["db"]
+
+    def tearDown(self):
+        self.tmpdir.cleanup()
+
+    # -- helpers -----------------------------------------------------------
+
+    def post_letter(self, **overrides):
+        return self.client.post("/api/letters", json=make_payload(**overrides))
+
+    def create_demo_call(self, **overrides):
+        res = self.post_letter(delivery_type="call", demo=True, **overrides)
+        self.assertEqual(res.status_code, 201, res.get_data(as_text=True))
+        return res.get_json()["letter"]
+
+    def make_due(self, letter_id, seconds_ago=5):
+        with self.db.writer() as conn:
+            conn.execute(
+                "UPDATE letters SET scheduled_at = ? WHERE id = ?",
+                (to_iso(utcnow() - timedelta(seconds=seconds_ago)), letter_id),
+            )
+
+    # -- pages & health ----------------------------------------------------
+
+    def test_index_page_loads(self):
+        res = self.client.get("/")
+        self.assertEqual(res.status_code, 200)
+        html = res.get_data(as_text=True)
+        self.assertIn("Santa's Post Office", html)
+        self.assertIn("Santa's Mailbox", html)
+        self.assertIn("Santa's Call", html)
+        self.assertIn("Write a Letter", html)
+        self.assertIn("only 1 phone call per day", html)
+        self.assertIn("Demo / test mode", html)
+        self.assertIn("/static/app.js", html)
+        self.assertIn("/static/style.css", html)
+        self.assertIn("lang=\"en\"", html)
+
+    def test_health_endpoint(self):
+        res = self.client.get("/api/health")
+        self.assertEqual(res.status_code, 200)
+        data = res.get_json()
+        self.assertTrue(data["ok"])
+        self.assertTrue(data["demo_enabled"])
+        self.assertFalse(data["openai_enabled"])
+        self.assertFalse(data["twilio_configured"])
+        self.assertEqual(data["max_letter_length"], 1000)
+
+    def test_unknown_api_route_returns_json_404(self):
+        res = self.client.get("/api/does-not-exist")
+        self.assertEqual(res.status_code, 404)
+        self.assertEqual(res.get_json()["error"], "NOT_FOUND")
+
+    # -- validation --------------------------------------------------------
+
+    def test_letter_validation_errors(self):
+        expected = [
+            make_payload(child_name=""),
+            make_payload(child_name="x" * 31),
+            make_payload(age="abc"),
+            make_payload(letter_text="hi"),
+            make_payload(letter_text="a" * 1001),
+            make_payload(delivery_type="sms"),
+            make_payload(phone="12345"),
+            make_payload(phone=""),
+        ]
+        for payload in expected:
+            with self.subTest(payload={k: (v[:20] if isinstance(v, str) else v) for k, v in payload.items()}):
+                res = self.client.post("/api/letters", json=payload)
+                self.assertEqual(res.status_code, 400)
+                body = res.get_json()
+                self.assertFalse(body["ok"])
+                self.assertIn(body["error"], ("VALIDATION", "INVALID_PHONE"))
+                self.assertTrue(body["message"])
+
+    def test_invalid_json_body_is_rejected(self):
+        res = self.client.post("/api/letters", data="not json at all", content_type="application/json")
+        self.assertEqual(res.status_code, 400)
+
+    def test_phone_normalization(self):
+        self.assertEqual(normalize_phone("555-010-1234"), ("15550101234", "+15550101234"))
+        self.assertEqual(normalize_phone("(555) 010-1234"), ("15550101234", "+15550101234"))
+        self.assertEqual(normalize_phone("1-555-010-1234"), ("15550101234", "+15550101234"))
+        self.assertEqual(normalize_phone("010-1234-5678"), ("821012345678", "+821012345678"))
+        self.assertEqual(normalize_phone("+82 10-1234-5678"), ("821012345678", "+821012345678"))
+        self.assertEqual(normalize_phone("+44 20 7946 0958"), ("442079460958", "+442079460958"))
+        for bad in ("", "123", "not-a-phone", "+12"):
+            with self.assertRaises(PhoneValidationError):
+                normalize_phone(bad)
+
+    # -- letters: scheduling & demo -----------------------------------------
+
+    def test_submit_letter_is_scheduled_within_one_hour(self):
+        res = self.post_letter()
+        self.assertEqual(res.status_code, 201)
+        data = res.get_json()
+        letter = data["letter"]
+        self.assertTrue(data["ok"])
+        self.assertFalse(data["demo_applied"])
+        self.assertEqual(letter["status"], "scheduled")
+        self.assertEqual(letter["delivery_type"], "letter")
+        self.assertIsNone(letter["reply_text"])
+        self.assertIsNone(letter["delivered_at"])
+        self.assertFalse(letter["demo"])
+        diff = (from_iso(letter["scheduled_at"]) - from_iso(letter["created_at"])).total_seconds()
+        self.assertEqual(diff, 600)  # configured 10 minutes
+        self.assertLessEqual(diff, 3600)
+        self.assertEqual(letter["age"], "7")
+        self.assertEqual(letter["letter_text"], GOOD_LETTER)
+        # Raw phone number is never returned, only a masked version.
+        raw = json.dumps(data)
+        self.assertNotIn("15550101234", raw)
+        self.assertNotIn("5550101234", raw)
+        self.assertTrue(letter["phone_masked"].endswith("1234"))
+        self.assertIn("•", letter["phone_masked"])
+
+    def test_default_delay_stays_within_one_hour_even_if_configured_higher(self):
+        app = create_app({
+            "TESTING": True,
+            "DATABASE_PATH": os.path.join(self.tmpdir.name, "cap.db"),
+            "DISABLE_SCHEDULER": True,
+            "RATE_LIMIT_ENABLED": False,
+            "LETTER_DELAY_MIN_MINUTES": 55,
+            "LETTER_DELAY_MAX_MINUTES": 120,
+            "CALL_DELAY_MIN_MINUTES": 1,
+            "CALL_DELAY_MAX_MINUTES": 90,
+        })
+        client = app.test_client()
+        letter = client.post("/api/letters", json=make_payload()).get_json()["letter"]
+        diff = (from_iso(letter["scheduled_at"]) - from_iso(letter["created_at"])).total_seconds()
+        self.assertGreaterEqual(diff, 55 * 60)
+        self.assertLessEqual(diff, 3600)
+
+        call = client.post(
+            "/api/letters", json=make_payload(phone="555-010-7777", delivery_type="call")
+        ).get_json()["letter"]
+        call_diff = (from_iso(call["scheduled_at"]) - from_iso(call["created_at"])).total_seconds()
+        self.assertGreaterEqual(call_diff, 60)
+        self.assertLessEqual(call_diff, 3600)
+
+    def test_demo_letter_is_delivered_immediately_with_handwritten_reply(self):
+        res = self.post_letter(demo=True)
+        self.assertEqual(res.status_code, 201)
+        data = res.get_json()
+        letter = data["letter"]
+        self.assertTrue(data["demo_applied"])
+        self.assertEqual(letter["status"], "delivered")
+        self.assertTrue(letter["demo"])
+        self.assertEqual(letter["scheduled_at"], letter["created_at"])
+        self.assertIsNotNone(letter["delivered_at"])
+        reply = letter["reply_text"]
+        self.assertIsInstance(reply, str)
+        self.assertGreater(len(reply), 300)
+        self.assertIn("Emma", reply)
+        self.assertIn("bicycle", reply.lower())
+        self.assertIn("rudolph", reply.lower())
+        self.assertIn("Santa Claus", reply)
+        self.assertIn("P.S.", reply)
+        self.assertTrue(reply.startswith(("Dear", "My dear", "Hello", "Dearest")))
+
+    def test_deliver_now_endpoint_is_verified_and_idempotent(self):
+        created = self.post_letter().get_json()["letter"]
+        letter_id = created["id"]
+
+        # Wrong phone number cannot fetch or deliver the letter.
+        res = self.client.post(f"/api/letters/{letter_id}/deliver-now", json={"phone": "555-010-9999"})
+        self.assertEqual(res.status_code, 404)
+
+        res = self.client.post(f"/api/letters/{letter_id}/deliver-now", json={"phone": US_PHONE})
+        self.assertEqual(res.status_code, 200)
+        delivered = res.get_json()["letter"]
+        self.assertEqual(delivered["status"], "delivered")
+        first_reply = delivered["reply_text"]
+        self.assertIsNotNone(first_reply)
+
+        # Calling again is harmless and does not regenerate the reply.
+        res2 = self.client.post(f"/api/letters/{letter_id}/deliver-now", json={"phone": "(555) 010-1234"})
+        self.assertEqual(res2.status_code, 200)
+        self.assertEqual(res2.get_json()["letter"]["reply_text"], first_reply)
+
+        res3 = self.client.post("/api/letters/99999/deliver-now", json={"phone": US_PHONE})
+        self.assertEqual(res3.status_code, 404)
+
+        res4 = self.client.post(f"/api/letters/{letter_id}/deliver-now", json={"phone": "bad"})
+        self.assertEqual(res4.status_code, 400)
+
+    def test_demo_disabled_blocks_instant_delivery(self):
+        app = create_app({
+            "TESTING": True,
+            "DATABASE_PATH": os.path.join(self.tmpdir.name, "nodemo.db"),
+            "DISABLE_SCHEDULER": True,
+            "RATE_LIMIT_ENABLED": False,
+            "DEMO_ENABLED": False,
+        })
+        client = app.test_client()
+        self.assertFalse(client.get("/api/health").get_json()["demo_enabled"])
+        res = client.post("/api/letters", json=make_payload(demo=True))
+        self.assertEqual(res.status_code, 201)
+        data = res.get_json()
+        self.assertFalse(data["demo_applied"])
+        self.assertEqual(data["letter"]["status"], "scheduled")
+
+        res = client.post(
+            f"/api/letters/{data['letter']['id']}/deliver-now", json={"phone": US_PHONE}
+        )
+        self.assertEqual(res.status_code, 403)
+        self.assertEqual(res.get_json()["error"], "DEMO_DISABLED")
+
+    # -- mailbox & scheduler ------------------------------------------------
+
+    def test_mailbox_lookup_by_phone(self):
+        self.post_letter()
+        self.post_letter(delivery_type="call")
+        res = self.client.get("/api/mailbox", query_string={"phone": "(555) 010-1234"})
+        self.assertEqual(res.status_code, 200)
+        data = res.get_json()
+        self.assertTrue(data["ok"])
+        self.assertEqual(len(data["letters"]), 2)
+        self.assertTrue(data["call_used_today"])
+        self.assertTrue(data["demo_enabled"])
+        self.assertNotIn("15550101234", json.dumps(data))
+        self.assertTrue(data["phone_masked"].endswith("1234"))
+        types = sorted(l["delivery_type"] for l in data["letters"])
+        self.assertEqual(types, ["call", "letter"])
+
+        empty = self.client.get("/api/mailbox", query_string={"phone": "555-010-0000"}).get_json()
+        self.assertEqual(empty["letters"], [])
+        self.assertFalse(empty["call_used_today"])
+
+        self.assertEqual(self.client.get("/api/mailbox").status_code, 400)
+        self.assertEqual(
+            self.client.get("/api/mailbox", query_string={"phone": "nope"}).status_code, 400
+        )
+
+    def test_scheduled_letter_is_delivered_on_read_when_due(self):
+        letter = self.post_letter().get_json()["letter"]
+        # Still in the future → stays scheduled.
+        data = self.client.get("/api/mailbox", query_string={"phone": US_PHONE}).get_json()
+        self.assertEqual(data["letters"][0]["status"], "scheduled")
+        self.assertIsNone(data["letters"][0]["reply_text"])
+
+        self.make_due(letter["id"])
+        data = self.client.get("/api/mailbox", query_string={"phone": US_PHONE}).get_json()
+        delivered = data["letters"][0]
+        self.assertEqual(delivered["status"], "delivered")
+        self.assertIsNotNone(delivered["delivered_at"])
+        self.assertIn("Emma", delivered["reply_text"])
+        self.assertIn("bicycle", delivered["reply_text"].lower())
+
+    def test_process_due_letters_is_idempotent(self):
+        letter = self.post_letter().get_json()["letter"]
+        self.make_due(letter["id"])
+        first = process_due_letters(self.db)
+        self.assertEqual(len(first), 1)
+        reply = first[0]["reply_text"]
+        second = process_due_letters(self.db)
+        self.assertEqual(second, [])
+        self.assertEqual(self.db.get_letter(letter["id"])["reply_text"], reply)
+
+    def test_due_call_without_twilio_becomes_ready_in_browser(self):
+        call_letter = self.post_letter(delivery_type="call").get_json()["letter"]
+        self.assertEqual(call_letter["status"], "scheduled")
+        self.make_due(call_letter["id"])
+        delivered = process_due_letters(self.db)
+        self.assertEqual(len(delivered), 1)
+        updated = letter_view(delivered[0])
+        self.assertEqual(updated["status"], "delivered")
+        self.assertTrue(updated["call_ready"])
+        self.assertIsNone(updated["reply_text"])
+        self.assertIsNone(updated["call_error"])
+        self.assertIsNotNone(updated["delivered_at"])
+
+    # -- daily call limit ---------------------------------------------------
+
+    def test_submitting_call_and_daily_limit_429(self):
+        first = self.post_letter(delivery_type="call")
+        self.assertEqual(first.status_code, 201)
+        self.assertEqual(first.get_json()["letter"]["status"], "scheduled")
+
+        # Same number written differently → still blocked with a friendly message.
+        second = self.post_letter(phone="(555) 010-1234", child_name="Emma Again", delivery_type="call")
+        self.assertEqual(second.status_code, 429)
+        body = second.get_json()
+        self.assertEqual(body["error"], "DAILY_CALL_LIMIT")
+        self.assertIn("only 1 phone call per day", body["message"])
+        self.assertIn("extra busy", body["message"])
+
+        # A different phone number is fine.
+        other = self.post_letter(phone="555-010-9999", child_name="Leo", delivery_type="call")
+        self.assertEqual(other.status_code, 201)
+
+        # A letter reply is always allowed, even after the call was used.
+        letter_res = self.post_letter(child_name="Emma Third", delivery_type="letter")
+        self.assertEqual(letter_res.status_code, 201)
+
+        mailbox = self.client.get("/api/mailbox", query_string={"phone": US_PHONE}).get_json()
+        self.assertTrue(mailbox["call_used_today"])
+        self.assertEqual(len(mailbox["letters"]), 2)
+
+    def test_daily_call_limit_resets_after_the_day_changes(self):
+        first = self.post_letter(delivery_type="call").get_json()["letter"]
+        with self.db.writer() as conn:
+            conn.execute(
+                "UPDATE letters SET created_at = ? WHERE id = ?",
+                (to_iso(utcnow() - timedelta(days=2)), first["id"]),
+            )
+        again = self.post_letter(delivery_type="call")
+        self.assertEqual(again.status_code, 201)
+
+    # -- calls & real-time chat ---------------------------------------------
+
+    def test_demo_call_and_realtime_conversation_flow(self):
+        call_letter = self.create_demo_call()
+        self.assertEqual(call_letter["status"], "delivered")
+        self.assertTrue(call_letter["call_ready"])
+        self.assertIsNone(call_letter["reply_text"])
+        letter_id = call_letter["id"]
+
+        # Start the call → Santa greets the child using details from the letter.
+        start = self.client.post("/api/call/start", json={"letter_id": letter_id, "phone": US_PHONE})
+        self.assertEqual(start.status_code, 200)
+        start_data = start.get_json()
+        self.assertTrue(start_data["new_greeting"])
+        self.assertEqual(len(start_data["messages"]), 1)
+        greeting = start_data["messages"][0]["content"]
+        self.assertEqual(start_data["messages"][0]["role"], "santa")
+        self.assertIn("Emma", greeting)
+        self.assertIn("bicycle", greeting.lower())
+
+        # Starting again does not duplicate the greeting.
+        start2 = self.client.post("/api/call/start", json={"letter_id": letter_id, "phone": US_PHONE})
+        self.assertEqual(start2.status_code, 200)
+        self.assertFalse(start2.get_json()["new_greeting"])
+        self.assertEqual(len(start2.get_json()["messages"]), 1)
+
+        # Ask about Rudolph → Santa answers in character.
+        chat1 = self.client.post(
+            "/api/call/chat",
+            json={"letter_id": letter_id, "phone": US_PHONE, "message": "How is Rudolph?"},
+        )
+        self.assertEqual(chat1.status_code, 200)
+        chat1_data = chat1.get_json()
+        self.assertFalse(chat1_data["end_call"])
+        self.assertIn("rudolph", chat1_data["reply"].lower())
+        self.assertEqual(chat1_data["status"], "delivered")
+
+        # Ask about the present → Santa remembers the bicycle from the letter.
+        chat2 = self.client.post(
+            "/api/call/chat",
+            json={"letter_id": letter_id, "phone": US_PHONE, "message": "What present will you bring me?"},
+        ).get_json()
+        self.assertIn("bicycle", chat2["reply"].lower())
+        self.assertFalse(chat2["end_call"])
+
+        # Say goodbye → Santa says farewell and the call completes.
+        chat3 = self.client.post(
+            "/api/call/chat",
+            json={"letter_id": letter_id, "phone": US_PHONE, "message": "Goodbye Santa!"},
+        )
+        self.assertEqual(chat3.status_code, 200)
+        chat3_data = chat3.get_json()
+        self.assertTrue(chat3_data["end_call"])
+        self.assertEqual(chat3_data["status"], "completed")
+        self.assertIn("christmas", chat3_data["reply"].lower())
+
+        # No chatting after the call is over.
+        after = self.client.post(
+            "/api/call/chat",
+            json={"letter_id": letter_id, "phone": US_PHONE, "message": "Hello?"},
+        )
+        self.assertEqual(after.status_code, 409)
+        self.assertEqual(after.get_json()["error"], "CALL_FINISHED")
+
+        start_done = self.client.post("/api/call/start", json={"letter_id": letter_id, "phone": US_PHONE})
+        self.assertEqual(start_done.status_code, 409)
+
+        # Transcript is stored: greeting + 3 child/santa pairs.
+        history = self.client.get(
+            "/api/call/history", query_string={"letter_id": letter_id, "phone": US_PHONE}
+        )
+        self.assertEqual(history.status_code, 200)
+        messages = history.get_json()["messages"]
+        self.assertEqual(len(messages), 7)
+        self.assertEqual([m["role"] for m in messages],
+                         ["santa", "child", "santa", "child", "santa", "child", "santa"])
+
+        mailbox = self.client.get("/api/mailbox", query_string={"phone": US_PHONE}).get_json()
+        self.assertEqual(mailbox["letters"][0]["status"], "completed")
+        self.assertTrue(mailbox["letters"][0]["call_completed"])
+        self.assertTrue(mailbox["call_used_today"])
+
+    def test_call_and_chat_guards(self):
+        # A scheduled call cannot be started or chatted with yet.
+        scheduled = self.post_letter(delivery_type="call").get_json()["letter"]
+        res = self.client.post("/api/call/start", json={"letter_id": scheduled["id"], "phone": US_PHONE})
+        self.assertEqual(res.status_code, 409)
+        self.assertEqual(res.get_json()["error"], "CALL_NOT_READY")
+        res = self.client.post(
+            "/api/call/chat",
+            json={"letter_id": scheduled["id"], "phone": US_PHONE, "message": "Hi Santa"},
+        )
+        self.assertEqual(res.status_code, 409)
+
+        # A letter-type reply cannot be called.
+        letter_res = self.post_letter(phone="555-010-2222", demo=True).get_json()["letter"]
+        res = self.client.post("/api/call/start", json={"letter_id": letter_res["id"], "phone": "555-010-2222"})
+        self.assertEqual(res.status_code, 400)
+        self.assertEqual(res.get_json()["error"], "NOT_A_CALL")
+        res = self.client.get(
+            "/api/call/history", query_string={"letter_id": letter_res["id"], "phone": "555-010-2222"}
+        )
+        self.assertEqual(res.status_code, 400)
+
+        # Ready call: wrong phone, empty message, and over-long message.
+        call_letter = self.create_demo_call(phone="555-010-3333", child_name="Noah")
+        res = self.client.post("/api/call/start", json={"letter_id": call_letter["id"], "phone": US_PHONE})
+        self.assertEqual(res.status_code, 404)
+        res = self.client.post(
+            "/api/call/chat",
+            json={"letter_id": call_letter["id"], "phone": "555-010-3333", "message": "   "},
+        )
+        self.assertEqual(res.status_code, 400)
+        res = self.client.post(
+            "/api/call/chat",
+            json={"letter_id": call_letter["id"], "phone": "555-010-3333", "message": "x" * 501},
+        )
+        self.assertEqual(res.status_code, 400)
+        res = self.client.post(
+            "/api/call/chat",
+            json={"letter_id": call_letter["id"], "phone": "555-010-4444", "message": "Hello"},
+        )
+        self.assertEqual(res.status_code, 404)
+        res = self.client.post("/api/call/start", json={"letter_id": 424242, "phone": "555-010-3333"})
+        self.assertEqual(res.status_code, 404)
+
+    def test_call_end_endpoint(self):
+        call_letter = self.create_demo_call()
+        self.client.post("/api/call/start", json={"letter_id": call_letter["id"], "phone": US_PHONE})
+        self.client.post(
+            "/api/call/chat",
+            json={"letter_id": call_letter["id"], "phone": US_PHONE, "message": "Hello Santa!"},
+        )
+        end = self.client.post("/api/call/end", json={"letter_id": call_letter["id"], "phone": US_PHONE})
+        self.assertEqual(end.status_code, 200)
+        end_data = end.get_json()
+        self.assertEqual(end_data["letter"]["status"], "completed")
+        self.assertTrue(end_data["letter"]["call_completed"])
+        self.assertGreaterEqual(len(end_data["messages"]), 3)
+
+        # Ending again is idempotent.
+        end2 = self.client.post("/api/call/end", json={"letter_id": call_letter["id"], "phone": US_PHONE})
+        self.assertEqual(end2.status_code, 200)
+        self.assertEqual(end2.get_json()["letter"]["status"], "completed")
+
+        # Wrong phone cannot end someone else's call.
+        res = self.client.post("/api/call/end", json={"letter_id": call_letter["id"], "phone": "555-010-8888"})
+        self.assertEqual(res.status_code, 404)
+
+    # -- Twilio webhooks ----------------------------------------------------
+
+    def test_twilio_voice_webhook_unknown_token(self):
+        res = self.client.post("/api/twilio/voice", query_string={"token": "not-a-real-token"})
+        self.assertEqual(res.status_code, 200)
+        self.assertIn("text/xml", res.content_type)
+        body = res.get_data(as_text=True)
+        self.assertIn("<Response>", body)
+        self.assertIn("<Hangup/>", body)
+        self.assertIn("expired", body.lower())
+
+    def test_twilio_voice_and_gather_conversation(self):
+        call_letter = self.create_demo_call()
+        row = self.db.get_letter(call_letter["id"])
+        token = row["call_token"]
+        self.assertTrue(token)
+
+        with mock.patch.dict(os.environ, {"PUBLIC_BASE_URL": "https://santa.example.com"}):
+            self._run_twilio_voice_and_gather(call_letter, token)
+
+    def _run_twilio_voice_and_gather(self, call_letter, token):
+        # Twilio fetches the voice webhook when the child answers.
+        voice = self.client.post("/api/twilio/voice", query_string={"token": token})
+        self.assertEqual(voice.status_code, 200)
+        self.assertIn("text/xml", voice.content_type)
+        xml = voice.get_data(as_text=True)
+        self.assertIn("<Gather", xml)
+        self.assertIn('language="en-US"', xml)
+        self.assertIn('voice="Polly.Matthew"', xml)
+        self.assertIn("Emma", xml)
+        self.assertIn("bicycle", xml.lower())
+        self.assertIn(f"/api/twilio/gather?token={token}", xml)
+
+        # Twilio posts the child's speech to the gather webhook.
+        gather = self.client.post(
+            "/api/twilio/gather",
+            query_string={"token": token, "attempt": "1"},
+            data={"SpeechResult": "How is Rudolph?"},
+        )
+        self.assertEqual(gather.status_code, 200)
+        xml2 = gather.get_data(as_text=True)
+        self.assertIn("<Gather", xml2)
+        self.assertIn('language="en-US"', xml2)
+        self.assertIn("rudolph", xml2.lower())
+
+        # Silence → polite retry, then hang up after three misses.
+        silent1 = self.client.post(
+            "/api/twilio/gather", query_string={"token": token, "attempt": "1"}, data={"SpeechResult": ""}
+        )
+        self.assertIn("didn't quite catch", silent1.get_data(as_text=True))
+        self.assertIn("<Gather", silent1.get_data(as_text=True))
+        silent3 = self.client.post(
+            "/api/twilio/gather", query_string={"token": token, "attempt": "3"}, data={"SpeechResult": ""}
+        )
+        self.assertIn("<Hangup/>", silent3.get_data(as_text=True))
+
+        # Goodbye ends the call.
+        bye = self.client.post(
+            "/api/twilio/gather",
+            query_string={"token": token, "attempt": "2"},
+            data={"SpeechResult": "Goodbye Santa, thank you!"},
+        )
+        self.assertEqual(bye.status_code, 200)
+        self.assertIn("<Hangup/>", bye.get_data(as_text=True))
+        self.assertEqual(self.db.get_letter(call_letter["id"])["status"], "completed")
+
+        # A finished call rejects further Twilio requests gracefully.
+        after = self.client.post(
+            "/api/twilio/gather",
+            query_string={"token": token, "attempt": "1"},
+            data={"SpeechResult": "Hello?"},
+        )
+        self.assertIn("already ended", after.get_data(as_text=True))
+        after_voice = self.client.get("/api/twilio/voice", query_string={"token": token})
+        self.assertIn("<Hangup/>", after_voice.get_data(as_text=True))
+
+        self.assertEqual(len(self.db.get_messages(call_letter["id"])), 5)
+
+    def test_twilio_status_callback(self):
+        first = self.create_demo_call(phone="555-010-5555")
+        token1 = self.db.get_letter(first["id"])["call_token"]
+        res = self.client.post(
+            "/api/twilio/status", query_string={"token": token1}, data={"CallStatus": "completed"}
+        )
+        self.assertEqual(res.status_code, 204)
+        self.assertEqual(self.db.get_letter(first["id"])["status"], "completed")
+
+        second = self.create_demo_call(phone="555-010-6666")
+        token2 = self.db.get_letter(second["id"])["call_token"]
+        res = self.client.post(
+            "/api/twilio/status", query_string={"token": token2}, data={"CallStatus": "no-answer"}
+        )
+        self.assertEqual(res.status_code, 204)
+        row = self.db.get_letter(second["id"])
+        self.assertEqual(row["status"], "delivered")
+        self.assertIn("no-answer", row["call_error"])
+
+        view = self.client.get("/api/mailbox", query_string={"phone": "555-010-6666"}).get_json()["letters"][0]
+        self.assertIn("browser", view["call_error"])
+        self.assertNotIn("no-answer", view["call_error"])
+
+    def test_twilio_voice_get_method_also_works(self):
+        call_letter = self.create_demo_call(phone="555-010-7770")
+        token = self.db.get_letter(call_letter["id"])["call_token"]
+        res = self.client.get("/api/twilio/voice", query_string={"token": token})
+        self.assertEqual(res.status_code, 200)
+        self.assertIn("<Gather", res.get_data(as_text=True))
+
+    # -- Twilio outbound call placement (mocked) -----------------------------
+
+    @mock.patch("voice_call.twilio_configured", return_value=True)
+    @mock.patch("voice_call.place_call")
+    def test_demo_call_places_twilio_call_when_configured(self, mock_place, _mock_configured):
+        mock_place.return_value = {"ok": True, "sid": "CA_TEST_123", "error": None}
+        res = self.post_letter(delivery_type="call", demo=True)
+        self.assertEqual(res.status_code, 201)
+        mock_place.assert_called_once()
+        to_number, token_arg = mock_place.call_args[0]
+        self.assertEqual(to_number, "+15550101234")
+        self.assertTrue(token_arg)
+        row = self.db.get_letter(res.get_json()["letter"]["id"])
+        self.assertEqual(row["call_sid"], "CA_TEST_123")
+        self.assertIsNone(row["call_error"])
+
+    @mock.patch("voice_call.twilio_configured", return_value=True)
+    @mock.patch(
+        "voice_call.place_call",
+        return_value={"ok": False, "sid": None, "error": "Twilio error 21211: bad number"},
+    )
+    def test_twilio_failure_keeps_browser_call_available(self, _mock_place, _mock_configured):
+        res = self.post_letter(delivery_type="call", demo=True)
+        self.assertEqual(res.status_code, 201)
+        letter = res.get_json()["letter"]
+        self.assertEqual(letter["status"], "delivered")
+        self.assertTrue(letter["call_ready"])
+        self.assertIn("browser", letter["call_error"])
+        row = self.db.get_letter(letter["id"])
+        self.assertIn("21211", row["call_error"])
+
+    @mock.patch("voice_call.twilio_configured", return_value=True)
+    @mock.patch("voice_call.place_call", return_value={"ok": True, "sid": "CA_DUE_1", "error": None})
+    def test_due_call_delivery_places_twilio_call_once(self, mock_place, _mock_configured):
+        call_letter = self.post_letter(delivery_type="call").get_json()["letter"]
+        self.make_due(call_letter["id"], seconds_ago=1)
+        delivered = process_due_letters(self.db)
+        self.assertEqual(len(delivered), 1)
+        mock_place.assert_called_once()
+        row = self.db.get_letter(call_letter["id"])
+        self.assertEqual(row["status"], "delivered")
+        self.assertEqual(row["call_sid"], "CA_DUE_1")
+        # A second tick must not dial again.
+        process_due_letters(self.db)
+        self.assertEqual(mock_place.call_count, 1)
+
+    # -- rate limiting ------------------------------------------------------
+
+    def test_rate_limits(self):
+        app = create_app({
+            "TESTING": True,
+            "DATABASE_PATH": os.path.join(self.tmpdir.name, "ratelimit.db"),
+            "DISABLE_SCHEDULER": True,
+            "DEMO_ENABLED": True,
+            "RATE_LIMIT_ENABLED": True,
+            "RATE_LIMIT_LETTERS_PER_HOUR": 2,
+            "RATE_LIMIT_LOOKUPS_PER_MINUTE": 2,
+            "RATE_LIMIT_CHAT_PER_MINUTE": 100,
+        })
+        client = app.test_client()
+        self.assertEqual(client.post("/api/letters", json=make_payload()).status_code, 201)
+        self.assertEqual(client.post("/api/letters", json=make_payload()).status_code, 201)
+        third = client.post("/api/letters", json=make_payload())
+        self.assertEqual(third.status_code, 429)
+        self.assertEqual(third.get_json()["error"], "RATE_LIMITED")
+
+        self.assertEqual(client.get("/api/mailbox", query_string={"phone": US_PHONE}).status_code, 200)
+        self.assertEqual(client.get("/api/mailbox", query_string={"phone": US_PHONE}).status_code, 200)
+        limited = client.get("/api/mailbox", query_string={"phone": US_PHONE})
+        self.assertEqual(limited.status_code, 429)
+        self.assertEqual(limited.get_json()["error"], "RATE_LIMITED")
+
+
+class SantaAiFallbackTests(unittest.TestCase):
+    """Unit tests for the built-in (no API key) English Santa persona."""
+
+    def test_analyze_letter_extracts_topics(self):
+        text = (
+            "Hi Santa! I am 8 years old. When I grow up I want to be a firefighter. "
+            "I was naughty once and got in trouble, but I helped my mom and I shared my toys. "
+            "My teacher said I am good at school. Are you real? How is Rudolph? "
+            "I would like a telescope for Christmas. My puppy is cute."
+        )
+        info = santa_ai.analyze_letter(text)
+        self.assertIn("telescope", [g.lower() for g in info["gifts"]])
+        self.assertEqual(info["dream"].lower(), "firefighter")
+        self.assertTrue(info["good_deeds"])
+        self.assertTrue(info["regret"])
+        self.assertTrue(info["school"])
+        self.assertIn("mom", info["family"])
+        self.assertIn("puppy", info["family"])
+        self.assertIn("real", info["questions"])
+        self.assertIn("rudolph", info["questions"])
+        self.assertEqual(info["age_in_text"], "8")
+        self.assertTrue(info["snippet"])
+
+    def test_build_letter_reply_personalizes_each_letter(self):
+        reply = santa_ai.build_letter_reply(
+            "Liam",
+            "6",
+            "Dear Santa, I want to be a firefighter when I grow up. I have been good and "
+            "helped my mom. How is Rudolph? I would like a telescope for Christmas.",
+            seed=7,
+        )
+        lower = reply.lower()
+        self.assertIn("Liam", reply)
+        self.assertIn("firefighter", lower)
+        self.assertIn("mom", lower)
+        self.assertIn("rudolph", lower)
+        self.assertIn("telescope", lower)
+        self.assertIn("santa claus", lower)
+        self.assertIn("p.s.", lower)
+        self.assertGreater(len(reply), 400)
+
+        another = santa_ai.build_letter_reply("Zoe", None, "hi santa", seed=3)
+        self.assertIn("Zoe", another)
+        self.assertIn("Santa Claus", another)
+        self.assertGreater(len(another), 250)
+        self.assertNotIn("{", another)
+        self.assertNotIn("None", another)
+
+    def test_fallback_chat_is_context_aware(self):
+        letter = {
+            "id": 5,
+            "child_name": "Emma",
+            "age": "7",
+            "letter_text": GOOD_LETTER,
+        }
+        greeting = santa_ai.call_greeting(letter)
+        self.assertIn("Emma", greeting)
+        self.assertIn("bicycle", greeting.lower())
+
+        rudolph = santa_ai.chat_reply(letter, [], "How is Rudolph?")
+        self.assertIn("rudolph", rudolph["reply"].lower())
+        self.assertFalse(rudolph["end_call"])
+        self.assertEqual(rudolph["source"], "fallback")
+
+        present = santa_ai.chat_reply(letter, [], "What present will you bring me?")
+        self.assertIn("bicycle", present["reply"].lower())
+
+        letter_read = santa_ai.chat_reply(letter, [], "Did you read my letter?")
+        self.assertIn("letter", letter_read["reply"].lower())
+
+        bye = santa_ai.chat_reply(letter, [{"role": "santa", "content": greeting}], "Bye bye Santa!")
+        self.assertTrue(bye["end_call"])
+        self.assertIn("Emma", bye["reply"])
+
+        thanks = santa_ai.chat_reply(letter, [], "Thank you Santa!")
+        self.assertFalse(thanks["end_call"])
+
+        generic = santa_ai.chat_reply(letter, [], "I built a giant castle out of blocks today")
+        self.assertFalse(generic["end_call"])
+        self.assertIn("?", generic["reply"])  # Santa asks a follow-up question
+
+    def test_openai_unreachable_falls_back_to_builtin_santa(self):
+        letter = {
+            "id": 42,
+            "child_name": "Ava",
+            "age": "5",
+            "letter_text": "I would like a teddy bear for Christmas!",
+        }
+        with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test-invalid", "OPENAI_BASE_URL": "http://127.0.0.1:9/v1"}):
+            with mock.patch("santa_ai.urllib.request.urlopen", side_effect=urllib.error.URLError("offline")):
+                reply = santa_ai.generate_letter_reply(letter)
+                chat = santa_ai.chat_reply(letter, [], "How is Rudolph?")
+        self.assertIn("Ava", reply)
+        self.assertIn("teddy bear", reply.lower())
+        self.assertEqual(chat["source"], "fallback")
+        self.assertIn("rudolph", chat["reply"].lower())
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

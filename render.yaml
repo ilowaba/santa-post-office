@@ -1,0 +1,14 @@
+services:
+  - type: web
+    name: santas-post-office
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn --workers 1 --threads 8 --bind 0.0.0.0:$PORT --timeout 120 app:app
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.1
+      - key: DEMO_MODE
+        value: "true"
+      - key: RATE_LIMIT_ENABLED
+        value: "true"
