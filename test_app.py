@@ -10,6 +10,7 @@ import os
 import tempfile
 import unittest
 import urllib.error
+import base64
 from datetime import timedelta
 from unittest import mock
 
@@ -33,6 +34,7 @@ for _key in (
     os.environ.pop(_key, None)
 
 import santa_ai  # noqa: E402
+import tts  # noqa: E402
 import voice_call  # noqa: E402
 from app import create_app, default_database_path, letter_view  # noqa: E402
 from db import (  # noqa: E402
@@ -84,6 +86,11 @@ class SantaAppTestCase(unittest.TestCase):
         })
         self.client = self.app.test_client()
         self.db: Database = self.app.extensions["db"]
+        # Unit tests must never hit the real TTS network service.
+        tts.clear_cache()
+        self._tts_patch = mock.patch("app.tts.synthesize", return_value=None)
+        self.mock_tts = self._tts_patch.start()
+        self.addCleanup(self._tts_patch.stop)
 
     def tearDown(self):
         self.tmpdir.cleanup()
@@ -148,6 +155,12 @@ class SantaAppTestCase(unittest.TestCase):
             "resume()",
             "speechSynthesis",
             "Live Caption",
+            # Server Neural TTS playback (human-sounding grandpa voice)
+            "greeting_audio",
+            "audio_base64",
+            "base64ToBlobUrl",
+            "primeSantaAudio",
+            "SILENT_WAV",
         ):
             self.assertIn(marker, js, marker)
 
@@ -813,6 +826,10 @@ class InAppCallModeTests(unittest.TestCase):
         })
         self.client = self.app.test_client()
         self.db: Database = self.app.extensions["db"]
+        tts.clear_cache()
+        self._tts_patch = mock.patch("app.tts.synthesize", return_value=None)
+        self.mock_tts = self._tts_patch.start()
+        self.addCleanup(self._tts_patch.stop)
 
     def tearDown(self):
         self.tmpdir.cleanup()
@@ -1151,6 +1168,412 @@ class SantaAiFallbackTests(unittest.TestCase):
         self.assertIn("teddy bear", reply.lower())
         self.assertEqual(chat["source"], "fallback")
         self.assertIn("rudolph", chat["reply"].lower())
+
+    def test_chat_prompt_describes_kind_70s_american_grandpa_persona(self):
+        letter = {"id": 7, "child_name": "Emma", "age": "7", "letter_text": GOOD_LETTER}
+        prompt = santa_ai._chat_system_prompt(letter)
+        self.assertIn("70-year-old American grandfather", prompt)
+        self.assertIn("Never sound like an AI assistant", prompt)
+        self.assertIn("Well now...", prompt)
+        self.assertIn("Take your time, kiddo", prompt)
+        self.assertIn("<END>", prompt)
+        self.assertIn("Emma", prompt)
+        self.assertIn("bicycle", prompt.lower())
+        self.assertIn("70-year-old American grandfather", santa_ai._letter_system_prompt())
+
+    def test_fallback_greeting_sounds_like_a_kind_unhurried_grandpa(self):
+        letter = {"id": 5, "child_name": "Emma", "age": "7", "letter_text": GOOD_LETTER}
+        greeting = santa_ai.call_greeting(letter)
+        self.assertTrue(greeting.startswith("Well now"), greeting)
+        self.assertIn("Take your time, kiddo", greeting)
+        self.assertIn("Emma", greeting)
+        self.assertIn("bicycle", greeting.lower())
+        self.assertLessEqual(len(greeting.split()), 70)
+        # Plain spoken English — no emojis or markdown for Neural TTS.
+        self.assertFalse(any(ord(ch) > 0x2500 for ch in greeting), greeting)
+
+    def test_fallback_chat_keeps_warm_grandpa_voice(self):
+        letter = {"id": 5, "child_name": "Emma", "age": "7", "letter_text": GOOD_LETTER}
+        for message in (
+            "Thank you Santa!",
+            "I love you Santa",
+            "Hello Santa",
+            "I built a giant castle out of blocks today",
+        ):
+            reply = santa_ai.chat_reply(letter, [], message)
+            self.assertTrue(reply["reply"])
+            self.assertFalse(reply["end_call"])
+            self.assertFalse(any(ord(ch) > 0x2500 for ch in reply["reply"]), reply["reply"])
+            self.assertLessEqual(len(reply["reply"].split()), 55, reply["reply"])
+
+        thanks = santa_ai.chat_reply(letter, [], "Thank you Santa!")["reply"].lower()
+        self.assertTrue("welcome" in thanks or "grandpa" in thanks, thanks)
+        age_reply = santa_ai.chat_reply(letter, [], "How old are you?")["reply"].lower()
+        self.assertIn("seventy", age_reply)
+        farewell = santa_ai.chat_reply(letter, [], "Goodbye Santa!")
+        self.assertTrue(farewell["end_call"])
+        self.assertIn("christmas", farewell["reply"].lower())
+        self.assertIn("emma", farewell["reply"].lower())
+
+
+class TtsModuleTests(unittest.TestCase):
+    """Unit tests for Santa's server-side Neural TTS (all network calls mocked)."""
+
+    def setUp(self):
+        tts.clear_cache()
+
+    def _env_without(self, *keys, **extra):
+        env = {k: v for k, v in os.environ.items() if k not in keys}
+        env.update(extra)
+        return env
+
+    def _edge_fake(self, calls=None, fail_times=0):
+        state = {"fail": fail_times}
+
+        async def fake_stream(text, voice, rate, pitch):
+            if calls is not None:
+                calls.append({"text": text, "voice": voice, "rate": rate, "pitch": pitch})
+            if state["fail"] > 0:
+                state["fail"] -= 1
+                raise ConnectionError("service closed the connection")
+            return b"ID3-EDGE-MP3-AUDIO"
+
+        return fake_stream
+
+    def test_clean_text_strips_emojis_markdown_and_punctuation_noise(self):
+        cleaned = tts.clean_text("  Ho ho ho! 🎄 **Well now** — take your time...  ")
+        self.assertEqual(cleaned, "Ho ho ho! Well now, take your time…")
+
+    def test_clean_text_truncates_overlong_text(self):
+        cleaned = tts.clean_text("Well now. " * 400)
+        self.assertLessEqual(len(cleaned), tts.MAX_TEXT_CHARS)
+        self.assertTrue(cleaned.endswith("."))
+
+    def test_default_provider_is_free_edge_when_no_openai_key(self):
+        with mock.patch.dict(os.environ, self._env_without("OPENAI_API_KEY", "TTS_PROVIDER"), clear=True):
+            self.assertEqual(tts.provider_chain(), ["edge"])
+            info = tts.status_info()
+            self.assertEqual(info["provider"], "edge")
+            self.assertTrue(info["available"])
+            self.assertEqual(info["voice"], "en-US-AndrewNeural")
+            self.assertEqual(info["rate"], "-12%")
+            self.assertEqual(info["pitch"], "-8Hz")
+            self.assertEqual(info["fallback"], "browser")
+
+    def test_openai_tts_is_used_automatically_when_key_is_set(self):
+        env = self._env_without("TTS_PROVIDER", OPENAI_API_KEY="sk-test-123")
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertEqual(tts.provider_chain(), ["openai", "edge"])
+            info = tts.status_info()
+            self.assertEqual(info["provider"], "openai")
+            self.assertEqual(info["openai_model"], "gpt-4o-mini-tts")
+            self.assertEqual(info["openai_voice"], "ash")
+            self.assertEqual(info["fallback"], "edge")
+
+    def test_tts_provider_override_and_disable(self):
+        env = self._env_without("TTS_PROVIDER", OPENAI_API_KEY="sk-test-123")
+        env["TTS_PROVIDER"] = "edge"
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertEqual(tts.provider_chain(), ["edge"])
+        env["TTS_PROVIDER"] = "off"
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertEqual(tts.provider_chain(), [])
+            self.assertEqual(tts.primary_provider(), "none")
+            self.assertIsNone(tts.synthesize("Hello there"))
+
+    def test_edge_synthesis_uses_tuned_grandpa_voice_and_streams_mp3(self):
+        calls = []
+        env = self._env_without(
+            "OPENAI_API_KEY", "TTS_PROVIDER", "EDGE_TTS_VOICE", "EDGE_TTS_RATE", "EDGE_TTS_PITCH"
+        )
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch("tts._edge_stream", new=self._edge_fake(calls)):
+            result = tts.synthesize("Well now, hello there, Emma.")
+        self.assertEqual(result["provider"], "edge")
+        self.assertEqual(result["mime"], "audio/mpeg")
+        self.assertEqual(result["audio"], b"ID3-EDGE-MP3-AUDIO")
+        self.assertEqual(result["voice"], "en-US-AndrewNeural")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["voice"], "en-US-AndrewNeural")
+        self.assertEqual(calls[0]["rate"], "-12%")
+        self.assertEqual(calls[0]["pitch"], "-8Hz")
+        self.assertEqual(calls[0]["text"], "Well now, hello there, Emma.")
+
+    def test_edge_voice_settings_can_be_overridden_by_env(self):
+        calls = []
+        env = self._env_without(
+            "OPENAI_API_KEY", "TTS_PROVIDER", "EDGE_TTS_VOICE", "EDGE_TTS_RATE", "EDGE_TTS_PITCH"
+        )
+        env.update({
+            "EDGE_TTS_VOICE": "en-US-BrianNeural",
+            "EDGE_TTS_RATE": "-16%",
+            "EDGE_TTS_PITCH": "-10Hz",
+        })
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch("tts._edge_stream", new=self._edge_fake(calls)):
+            tts.synthesize("Hello there.")
+        self.assertEqual(calls[0]["voice"], "en-US-BrianNeural")
+        self.assertEqual(calls[0]["rate"], "-16%")
+        self.assertEqual(calls[0]["pitch"], "-10Hz")
+
+    def test_edge_retries_once_after_a_service_error(self):
+        calls = []
+        env = self._env_without("OPENAI_API_KEY", "TTS_PROVIDER")
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch("tts._edge_stream", new=self._edge_fake(calls, fail_times=1)), \
+                mock.patch("tts.time.sleep"):
+            result = tts.synthesize("Hello there, kiddo.")
+        self.assertEqual(result["provider"], "edge")
+        self.assertEqual(len(calls), 2)
+
+    def test_edge_failure_returns_none_so_browser_voice_can_take_over(self):
+        calls = []
+        env = self._env_without("OPENAI_API_KEY", "TTS_PROVIDER")
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch("tts._edge_stream", new=self._edge_fake(calls, fail_times=5)), \
+                mock.patch("tts.time.sleep"):
+            result = tts.synthesize("Hello there, kiddo.")
+        self.assertIsNone(result)
+
+    def test_repeated_failures_open_a_circuit_breaker(self):
+        calls = []
+        env = self._env_without("OPENAI_API_KEY", "TTS_PROVIDER")
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch("tts._edge_stream", new=self._edge_fake(calls, fail_times=99)), \
+                mock.patch("tts.time.sleep"):
+            for _ in range(tts.BREAKER_THRESHOLD):
+                self.assertIsNone(tts.synthesize("Hello there, kiddo."))
+            attempts_before = len(calls)
+            self.assertEqual(attempts_before, tts.BREAKER_THRESHOLD * tts.EDGE_ATTEMPTS)
+            # While the breaker is open, no network attempt is made.
+            self.assertIsNone(tts.synthesize("Hello there, kiddo."))
+            self.assertEqual(len(calls), attempts_before)
+
+    def test_synthesis_is_cached_for_repeated_lines(self):
+        calls = []
+        env = self._env_without("OPENAI_API_KEY", "TTS_PROVIDER")
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch("tts._edge_stream", new=self._edge_fake(calls)):
+            first = tts.synthesize("Merry Christmas, kiddo.")
+            second = tts.synthesize("Merry Christmas, kiddo.")
+        self.assertEqual(len(calls), 1)
+        self.assertFalse(first["cached"])
+        self.assertTrue(second["cached"])
+        self.assertEqual(second["audio"], first["audio"])
+
+    def test_synthesize_payload_returns_base64_mp3(self):
+        env = self._env_without("OPENAI_API_KEY", "TTS_PROVIDER")
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch("tts._edge_stream", new=self._edge_fake()):
+            payload = tts.synthesize_payload("Well now, hello there.")
+        self.assertEqual(payload["mime"], "audio/mpeg")
+        self.assertEqual(payload["provider"], "edge")
+        self.assertEqual(base64.b64decode(payload["audio_base64"]), b"ID3-EDGE-MP3-AUDIO")
+        self.assertNotIn("data_url", payload)
+
+    def test_openai_tts_request_carries_grandpa_instructions(self):
+        captured = {}
+
+        class FakeResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return b"ID3-OPENAI-MP3"
+
+        def fake_urlopen(request, timeout=None):
+            captured["url"] = request.full_url
+            captured["body"] = json.loads(request.data.decode("utf-8"))
+            captured["auth"] = request.headers.get("Authorization")
+            return FakeResponse()
+
+        env = self._env_without(
+            "TTS_PROVIDER", "OPENAI_TTS_MODEL", "OPENAI_TTS_VOICE", "OPENAI_TTS_SPEED",
+            OPENAI_API_KEY="sk-test-123",
+        )
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch("tts.urllib.request.urlopen", new=fake_urlopen):
+            result = tts.synthesize("Well now, hello there.")
+        self.assertEqual(result["provider"], "openai")
+        self.assertEqual(result["voice"], "ash")
+        self.assertTrue(captured["url"].endswith("/audio/speech"), captured["url"])
+        self.assertEqual(captured["auth"], "Bearer sk-test-123")
+        body = captured["body"]
+        self.assertEqual(body["model"], "gpt-4o-mini-tts")
+        self.assertEqual(body["voice"], "ash")
+        self.assertEqual(body["response_format"], "mp3")
+        self.assertIn("70-year-old American grandfather", body["instructions"])
+        self.assertEqual(body["speed"], 0.92)
+        self.assertEqual(body["input"], "Well now, hello there.")
+
+    def test_openai_failure_falls_back_to_edge_tts(self):
+        def failing_urlopen(request, timeout=None):
+            raise urllib.error.URLError("offline")
+
+        env = self._env_without("TTS_PROVIDER", OPENAI_API_KEY="sk-test-123")
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch("tts.urllib.request.urlopen", new=failing_urlopen), \
+                mock.patch("tts._edge_stream", new=self._edge_fake()):
+            result = tts.synthesize("Hello there, kiddo.")
+        self.assertEqual(result["provider"], "edge")
+        self.assertEqual(result["audio"], b"ID3-EDGE-MP3-AUDIO")
+
+
+class CallTtsApiTests(unittest.TestCase):
+    """API tests: Santa's Neural TTS audio rides along with call responses."""
+
+    FAKE_AUDIO = b"ID3FAKE-SANTA-MP3"
+
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.db_path = os.path.join(self.tmpdir.name, "tts.db")
+        self.app = create_app({
+            "TESTING": True,
+            "DATABASE_PATH": self.db_path,
+            "DISABLE_SCHEDULER": True,
+            "DEMO_ENABLED": True,
+            "RATE_LIMIT_ENABLED": False,
+            "CALL_DELAY_MIN_MINUTES": 10,
+            "CALL_DELAY_MAX_MINUTES": 10,
+        })
+        self.client = self.app.test_client()
+        tts.clear_cache()
+        self.synth = mock.patch("app.tts.synthesize", return_value=self._audio_entry()).start()
+        self.addCleanup(mock.patch.stopall)
+        self.addCleanup(self.tmpdir.cleanup)
+
+    def _audio_entry(self, provider="edge", voice="en-US-AndrewNeural"):
+        return {
+            "audio": self.FAKE_AUDIO,
+            "mime": "audio/mpeg",
+            "provider": provider,
+            "voice": voice,
+            "cached": False,
+        }
+
+    def _create_demo_call(self, **overrides):
+        res = self.client.post("/api/letters", json=make_payload(delivery_type="call", demo=True, **overrides))
+        self.assertEqual(res.status_code, 201, res.get_data(as_text=True))
+        return res.get_json()["letter"]
+
+    def test_call_start_embeds_neural_greeting_audio(self):
+        letter = self._create_demo_call()
+        start = self.client.post("/api/call/start", json={"letter_id": letter["id"], "phone": US_PHONE})
+        self.assertEqual(start.status_code, 200)
+        data = start.get_json()
+        self.assertTrue(data["new_greeting"])
+        audio = data["greeting_audio"]
+        self.assertIsNotNone(audio)
+        self.assertEqual(audio["mime"], "audio/mpeg")
+        self.assertEqual(audio["provider"], "edge")
+        self.assertEqual(audio["voice"], "en-US-AndrewNeural")
+        self.assertEqual(base64.b64decode(audio["audio_base64"]), self.FAKE_AUDIO)
+        synthesized_text = self.synth.call_args[0][0]
+        self.assertIn("Well now", synthesized_text)
+        self.assertIn("Emma", synthesized_text)
+
+    def test_call_start_without_new_greeting_skips_audio(self):
+        letter = self._create_demo_call()
+        self.client.post("/api/call/start", json={"letter_id": letter["id"], "phone": US_PHONE})
+        self.synth.reset_mock()
+        again = self.client.post(
+            "/api/call/start", json={"letter_id": letter["id"], "phone": US_PHONE}
+        ).get_json()
+        self.assertFalse(again["new_greeting"])
+        self.assertIsNone(again["greeting_audio"])
+        self.synth.assert_not_called()
+
+    def test_call_chat_embeds_audio_for_santa_reply(self):
+        letter = self._create_demo_call()
+        self.client.post("/api/call/start", json={"letter_id": letter["id"], "phone": US_PHONE})
+        chat = self.client.post(
+            "/api/call/chat",
+            json={"letter_id": letter["id"], "phone": US_PHONE, "message": "How is Rudolph?"},
+        )
+        self.assertEqual(chat.status_code, 200)
+        data = chat.get_json()
+        self.assertIsNotNone(data["audio"])
+        self.assertEqual(data["audio"]["mime"], "audio/mpeg")
+        self.assertEqual(base64.b64decode(data["audio"]["audio_base64"]), self.FAKE_AUDIO)
+        self.assertEqual(self.synth.call_args[0][0], data["reply"])
+
+    def test_call_still_works_when_tts_is_unavailable(self):
+        self.synth.return_value = None
+        letter = self._create_demo_call()
+        start = self.client.post("/api/call/start", json={"letter_id": letter["id"], "phone": US_PHONE}).get_json()
+        self.assertIsNone(start["greeting_audio"])
+        self.assertTrue(start["messages"][0]["content"])
+        chat = self.client.post(
+            "/api/call/chat",
+            json={"letter_id": letter["id"], "phone": US_PHONE, "message": "Hello Santa!"},
+        )
+        self.assertEqual(chat.status_code, 200)
+        body = chat.get_json()
+        self.assertIsNone(body["audio"])
+        self.assertTrue(body["reply"])
+
+    def test_call_still_works_when_tts_raises(self):
+        self.synth.side_effect = RuntimeError("boom")
+        letter = self._create_demo_call()
+        start = self.client.post("/api/call/start", json={"letter_id": letter["id"], "phone": US_PHONE})
+        self.assertEqual(start.status_code, 200)
+        self.assertIsNone(start.get_json()["greeting_audio"])
+
+    def test_tts_endpoint_returns_base64_mp3(self):
+        res = self.client.post("/api/call/tts", json={"text": "Well now, hello there, kiddo."})
+        self.assertEqual(res.status_code, 200)
+        data = res.get_json()
+        self.assertTrue(data["ok"])
+        self.assertTrue(data["available"])
+        self.assertEqual(data["mime"], "audio/mpeg")
+        self.assertEqual(data["provider"], "edge")
+        self.assertEqual(base64.b64decode(data["audio_base64"]), self.FAKE_AUDIO)
+        self.assertEqual(self.synth.call_args[0][0], "Well now, hello there, kiddo.")
+
+    def test_tts_endpoint_reports_unavailable_voice(self):
+        self.synth.return_value = None
+        res = self.client.post("/api/call/tts", json={"text": "Hello there."})
+        self.assertEqual(res.status_code, 200)
+        data = res.get_json()
+        self.assertFalse(data["available"])
+        self.assertIsNone(data["audio_base64"])
+        self.assertEqual(data["provider"], "none")
+
+    def test_tts_endpoint_validates_input(self):
+        self.assertEqual(self.client.post("/api/call/tts", json={"text": "   "}).status_code, 400)
+        too_long = "x" * (tts.MAX_TEXT_CHARS + 1)
+        res = self.client.post("/api/call/tts", json={"text": too_long})
+        self.assertEqual(res.status_code, 400)
+        self.assertEqual(res.get_json()["error"], "VALIDATION")
+
+    def test_health_reports_santa_voice_profile(self):
+        env = {k: v for k, v in os.environ.items() if k not in ("OPENAI_API_KEY", "TTS_PROVIDER")}
+        with mock.patch.dict(os.environ, env, clear=True):
+            health = self.client.get("/api/health").get_json()
+        info = health["tts"]
+        self.assertEqual(info["provider"], "edge")
+        self.assertEqual(info["voice"], "en-US-AndrewNeural")
+        self.assertEqual(info["rate"], "-12%")
+        self.assertEqual(info["pitch"], "-8Hz")
+        self.assertTrue(info["available"])
+
+    def test_tts_endpoint_is_rate_limited(self):
+        app = create_app({
+            "TESTING": True,
+            "DATABASE_PATH": os.path.join(self.tmpdir.name, "tts-limit.db"),
+            "DISABLE_SCHEDULER": True,
+            "RATE_LIMIT_ENABLED": True,
+            "RATE_LIMIT_TTS_PER_MINUTE": 2,
+        })
+        client = app.test_client()
+        for _ in range(2):
+            self.assertEqual(client.post("/api/call/tts", json={"text": "Ho ho ho!"}).status_code, 200)
+        limited = client.post("/api/call/tts", json={"text": "Ho ho ho!"})
+        self.assertEqual(limited.status_code, 429)
+        self.assertEqual(limited.get_json()["error"], "RATE_LIMITED")
 
 
 if __name__ == "__main__":

@@ -22,6 +22,24 @@ import urllib.request
 
 log = logging.getLogger("santa_ai")
 
+# Santa's persona everywhere he speaks or writes: a kind, gentle, unhurried
+# 70-year-old American grandfather — warm and human, never like an AI helper.
+SANTA_PERSONA = (
+    "You are Santa Claus: a warm, gentle, unhurried 70-year-old American grandfather "
+    "with a deep, soft, kindly voice — like a loving grandpa talking on the phone to a child."
+)
+SANTA_PERSONA_VOICE_RULES = (
+    "How you sound:\n"
+    "- Like a real 70-year-old American grandpa: warm, unhurried, a little slow, deeply kind. "
+    "Never sound like an AI assistant, a customer-service agent, a narrator or a robot, and never mention being an AI.\n"
+    "- Natural old-fashioned grandpa phrases now and then, such as \"Well now...\", "
+    "\"Oh my goodness...\", \"Take your time, kiddo.\", \"Bless your heart.\", \"Now then...\" or \"Ho ho ho.\"\n"
+    "- Simple, everyday American English with contractions, easy for a young child to understand.\n"
+    "- Short, spoken sentences with natural little pauses. Keep every reply to 1-3 short sentences "
+    "(at most 40 words), like a real phone call.\n"
+    "- Plain text only: no emojis, no markdown, no stage directions."
+)
+
 
 # ---------------------------------------------------------------------------
 # OpenAI helper (uses only the Python standard library)
@@ -282,8 +300,8 @@ _QUESTION_ANSWERS = {
         "Santa is real in the most wonderful way. I read every letter, check my list twice, and look after all the children of the world.",
     ],
     "age": [
-        "How old am I? Oh my, I am older than all the Christmas trees in the world—a very, very jolly grown-up grandpa!",
-        "I have been Santa for a long, long time—so long that the elves have to keep counting on their fingers!",
+        "How old am I? Oh my goodness, I am well past seventy now — older than all the Christmas trees in the world, and still a very jolly grandpa!",
+        "I have been Santa for a long, long time, and I am a proud old grandpa in my seventies. The elves have to keep counting my birthdays on their fingers!",
     ],
     "mrs_claus": [
         "Mrs. Claus sends you a big hug! She has been baking gingerbread cookies and humming Christmas carols all week.",
@@ -468,7 +486,8 @@ def build_letter_reply(child_name: str, age: str | None, letter_text: str, seed=
 
 def _letter_system_prompt() -> str:
     return (
-        "You are Santa Claus, writing a warm, magical handwritten reply letter to a child. "
+        "You are Santa Claus — a warm, gentle, unhurried 70-year-old American grandfather — "
+        "writing a warm, magical handwritten reply letter to a child. "
         "Write in English only, in plain text (no markdown, no headings). "
         "Length: 220-320 words. Start with 'Dear <child's name>,'. "
         "Reference specific details from the child's letter (quote or mention them naturally). "
@@ -517,16 +536,14 @@ def _chat_system_prompt(letter: dict) -> str:
     age = letter.get("age") or "not given"
     letter_text = (letter.get("letter_text") or "").strip()
     return (
-        f"You are Santa Claus on a live phone call with a child named {name} (age: {age}). "
+        f"{SANTA_PERSONA} You are on a live phone call with a child named {name} (age: {age}).\n"
         f"Here is the letter {name} sent you:\n\"\"\"\n{letter_text}\n\"\"\"\n\n"
-        "Speak in warm, simple, cheerful English that a young child understands. "
-        "Keep every reply to 1-3 short sentences (at most 40 words), like real phone conversation. "
-        "Stay in character as Santa at the North Pole: jolly, encouraging, a little playful. "
-        "Remember and refer to details from the child's letter when relevant. "
-        "Ask one easy follow-up question to keep the child talking. "
-        "Never promise a specific gift for sure—say you will do your best and the elves are working on it. "
-        "If the child says goodbye or wants to hang up, give a warm, short goodbye and put the token <END> on its own at the very end. "
-        "Do not use emojis or markdown."
+        f"{SANTA_PERSONA_VOICE_RULES}\n"
+        "- Remember and mention details from the child's letter when they fit naturally.\n"
+        "- Ask one easy follow-up question so the child keeps talking.\n"
+        "- Never promise a specific gift for sure — say you will do your best and the elves are working on it.\n"
+        "- If the child says goodbye or wants to hang up, give a warm, short grandpa goodbye and put "
+        "the token <END> on its own at the very end. Use <END> only then."
     )
 
 
@@ -542,10 +559,10 @@ _THANKS_CHAT_RE = re.compile(r"\b(?:thank\s+you|thanks|thank\s+you\s+santa|thank
 _LOVE_CHAT_RE = re.compile(r"\b(?:love\s+you|love\s+santa|i\s+love\s+you)\b", re.IGNORECASE)
 
 _FOLLOW_UPS = [
-    "So tell me, {name}, what was the best part of your day?",
+    "So tell me, {name}, what was the nicest part of your day?",
     "What is your favorite thing to do with your family?",
     "Have you been helping your mom and dad at home this week?",
-    "Is there anything else you would like to ask Santa?",
+    "Is there anything else you would like to ask your old grandpa Santa?",
     "What is your favorite Christmas song?",
     "Who is your best friend at school?",
     "What kind of cookie do you like best?",
@@ -572,10 +589,11 @@ def call_greeting(letter: dict) -> str:
 
     if openai_enabled():
         prompt = (
-            f"Write Santa's very first phone greeting to {name}. "
-            "It must be 2-3 short sentences: say hello with {name}'s name, say it is Santa calling from the North Pole, "
-            "and mention one specific detail from the letter. Then ask a simple question like how they are doing. "
-            "No emojis, no <END>.".replace("{name}", name)
+            f"Write Santa's very first phone greeting to {name}, in the voice of a warm, gentle, "
+            "unhurried 70-year-old American grandfather. "
+            "It must be 2-3 short spoken sentences: say hello with {name}'s name, say it is Santa calling "
+            "from the North Pole, mention one specific detail from the letter, and ask a simple question "
+            "like how they are doing. No emojis, no markdown, no <END>.".replace("{name}", name)
         )
         text = _openai_chat(
             [
@@ -588,17 +606,21 @@ def call_greeting(letter: dict) -> str:
         if text:
             return text.replace("<END>", "").strip()
 
-    parts = [f"Hello, {name}? This is Santa Claus calling from the North Pole! 🎄"]
+    # Keep the first thing a child hears short (3 spoken sentences, ~35 words)
+    # so the Neural TTS greeting arrives fast and feels like a real phone call.
     gifts = info.get("gifts", [])
+    snippet = info.get("snippet", "")
     if gifts:
-        gift_text = _article(gifts[0])
-        parts.append(f"I got your letter, and I saw that {gift_text} is on your wish list—I wrote it down in my golden book!")
-    elif len(info.get("snippet", "")) >= 8:
-        parts.append(f"I got your letter! You wrote, “{info['snippet']},” and it made me smile so big!")
+        detail = f"and oh my goodness, I got your letter, with {_article(gifts[0])} on your wish list"
+    elif 8 <= len(snippet) <= 70:
+        detail = f"and oh my goodness, I got your letter — you wrote, “{snippet}”"
     else:
-        parts.append("I got your letter, and it made my whole workshop smile!")
-    parts.append(f"I wanted to hear your voice today. How are you doing, {name}?")
-    return " ".join(parts)
+        detail = "and oh my goodness, I got your letter"
+    return (
+        f"Well now, hello there, {name}. "
+        f"This is Santa Claus, calling from the North Pole — {detail}! "
+        f"Take your time, kiddo, how are you doing today?"
+    )
 
 
 def chat_reply(letter: dict, history: list[dict], message: str) -> dict:
@@ -632,14 +654,14 @@ def chat_reply(letter: dict, history: list[dict], message: str) -> dict:
 
     if child_said_bye:
         reply = _pick_chat([
-            f"Aw, goodbye {name}! I had so much fun talking with you. Have a very merry Christmas—Santa loves you!",
-            f"Bye-bye, {name}! Thank you for your wonderful letter and for chatting with me. Be good and I will see you on Christmas Eve!",
-            f"It was so nice to hear your voice, {name}! Santa has to go check on the elves now. Merry Christmas, and sleep tight!",
+            f"Well now, goodbye {name}. I had such a lovely talk with you — best part of my whole day. You have a very merry Christmas now, and Santa loves you.",
+            f"Goodbye, {name}. Thank you for your sweet letter and for chatting with your old grandpa Santa. You be good now, and I will see you on Christmas Eve. Merry Christmas!",
+            f"Take care now, {name}. It was so nice to hear your voice. Santa has to go check on the elves — merry Christmas, and sleep tight.",
         ], history, santa_turns)
         return {"reply": reply, "end_call": True, "source": "fallback"}
 
     if santa_turns >= 22:
-        reply = f"Oh my, look at the time! The elves need me in the workshop, {name}. It was wonderful talking with you—have a merry Christmas!"
+        reply = f"Oh my goodness, look at the time. The elves need me in the workshop, {name}. It was wonderful talking with you — have a merry Christmas, kiddo."
         return {"reply": reply, "end_call": True, "source": "fallback"}
 
     # Topic matching against the child's letter
@@ -651,14 +673,14 @@ def chat_reply(letter: dict, history: list[dict], message: str) -> dict:
 
     if _THANKS_CHAT_RE.search(low):
         return {"reply": topic_reply([
-            "Oh, you are so welcome, {name}! Hearing your happy voice is the best present Santa could ask for.",
-            "Ho ho ho, you are very welcome! Thank you for writing to me—it made my whole week.",
+            "Oh, you are so welcome, {name}. Hearing your happy voice is the best present an old grandpa like me could ask for.",
+            "Well now, you are very welcome, kiddo. Thank you for writing to me — it made my whole week.",
         ]), "end_call": False, "source": "fallback"}
 
     if _LOVE_CHAT_RE.search(low):
         return {"reply": topic_reply([
-            "Aw, Santa loves you too, {name}! You just made my beard curl up with a big smile.",
-            "I love you too, {name}! You have such a kind heart—keep sharing that love with everyone around you.",
+            "Aw, Santa loves you too, {name}. You just made my old beard curl up with a big smile.",
+            "I love you too, {name}. You have such a kind heart — you keep sharing that love with everyone around you, you hear?",
         ]), "end_call": False, "source": "fallback"}
 
     # Keyword questions
@@ -686,72 +708,72 @@ def chat_reply(letter: dict, history: list[dict], message: str) -> dict:
         if message_gifts:
             wanted = message_gifts[0]
             reply = topic_reply([
-                f"Ho ho ho, {_article(wanted)}! That is a wonderful wish, {{name}}. I will add it to my big golden book, and the elves and I will do our very best!",
-                f"{_article(wanted).capitalize()}—what a lovely idea, {{name}}! I have written it on my list next to your letter. Keep being kind and helpful this week!",
+                f"Well now, {_article(wanted)}! That is a wonderful wish, {{name}}. I will add it to my big golden book, and the elves and I will do our very best for you.",
+                f"{_article(wanted).capitalize()} — oh, what a lovely idea, {{name}}. I have written it on my list right next to your letter. Now you keep being kind and helpful this week, you hear?",
             ])
         elif gifts:
             reply = topic_reply([
-                f"Ho ho ho, yes! You asked for {_article(gifts[0])}, right? I read it in your letter and wrote it in my big golden book. The elves are working on something special for you!",
-                f"I remember your letter very well—{_article(gifts[0])}! I have popped your wish into my big red bag of ideas. Keep being kind and helpful this week!",
+                f"Ho ho ho, yes indeed! You asked for {_article(gifts[0])}, right? I read it in your letter and wrote it in my big golden book, slow and careful. The elves are working on something special for you.",
+                f"I remember your letter very well — {_article(gifts[0])}! I have tucked your wish into my big red bag of ideas. Now you keep being kind and helpful this week, kiddo.",
             ])
         else:
             reply = topic_reply([
-                "I saw your letter and I am checking my list twice! The elves and I are working hard to make Christmas morning extra magical for you.",
-                "Ho ho ho, Santa always tries his very best to bring joy to good children! What is one thing that would make you smile the most?",
+                "Well now, I saw your letter and I am checking my list twice. The elves and I are working hard to make Christmas morning extra magical for you.",
+                "Ho ho ho, Santa always tries his very best to bring joy to good children. Now tell me, what is one thing that would make you smile the most?",
             ])
         return {"reply": reply, "end_call": False, "source": "fallback"}
 
     if re.search(r"\b(?:letter|did\s+you\s+read|my\s+letter|did\s+you\s+get)\b", low):
         if snippet:
-            reply = f"Of course I read it! You wrote, “{snippet},” and I read it to the elves at breakfast. It was one of my favorite letters this year."
+            reply = f"Of course I read it, {name}. You wrote, “{snippet},” and I read it out loud to the elves at breakfast, nice and slow. It was one of my favorite letters this year."
         else:
-            reply = "Of course I read your letter! It arrived at the North Pole on the winter wind, and I read every single word."
+            reply = "Of course I read your letter! It arrived at the North Pole on the winter wind, and I read every single word, slow and careful."
         return {"reply": reply, "end_call": False, "source": "fallback"}
 
     if re.search(r"\b(?:school|friend|teacher|class|homework)\b", low):
         return {"reply": topic_reply([
-            "School and friends are so important! Being kind to your classmates is one of the best ways to be on the nice list.",
-            "That sounds fun, {name}! I bet you are a great friend. What did you learn at school today?",
+            "Well now, school and friends are so important. Being kind to your classmates is one of the best ways to be on the nice list.",
+            "That sounds lovely, {name}. I bet you are a wonderful friend. Now tell me, what did you learn at school today?",
         ]), "end_call": False, "source": "fallback"}
 
     if re.search(r"\b(?:when\s+i\s+grow\s+up|dream|want\s+to\s+be)\b", low) and info.get("dream"):
-        return {"reply": f"Ah yes—{_article(info['dream'])}! What a wonderful dream, {name}. Keep practicing and believing in yourself, and you will shine!",
+        return {"reply": f"Well now, {_article(info['dream'])}! What a wonderful dream, {name}. You keep practicing and believing in yourself, and one day you will shine, I just know it.",
                 "end_call": False, "source": "fallback"}
 
     if re.search(r"\b(?:cookie|milk|carrot)\b", low):
         return {"reply": topic_reply([
-            "Ho ho ho, cookies are my favorite! Chocolate chip is my very favorite, and Rudolph loves carrots.",
-            "Mmm, cookies and milk! Just remember to leave a carrot out for Rudolph, too—he is always hungry after flying.",
+            "Ho ho ho, cookies are my favorite. Chocolate chip is my very favorite, and Rudolph loves carrots.",
+            "Mmm, cookies and milk — that sounds just lovely. Now remember to leave a carrot out for Rudolph too, he is always hungry after flying.",
         ]), "end_call": False, "source": "fallback"}
 
     if re.search(r"\b(?:good|nice|kind|naughty|help)\b", low):
         return {"reply": topic_reply([
-            "I have been watching, and I have seen you trying your best and being kind. Every kind thing you do adds a star to my list!",
-            "That is wonderful, {name}! The elves love hearing about children who help and share. Keep it up!",
+            "Well now, I have been watching, and I have seen you trying your best and being kind. Every kind thing you do adds a bright star to my list.",
+            "Oh, that is wonderful, {name}. The elves love hearing about children who help and share. You keep it up, kiddo.",
         ]), "end_call": False, "source": "fallback"}
 
     if re.search(r"\b(?:how\s+are\s+you|how\s+is\s+rudolph|how\s+are\s+the\s+reindeer|how\s+is\s+mrs)\b", low):
         return {"reply": topic_reply([
-            "I am feeling very jolly, thank you for asking! The reindeer are well fed, the elves are singing, and the sleigh is shiny and ready.",
-            "Ho ho ho, I am doing wonderfully! A little busy with Christmas coming, but chatting with you is the highlight of my day.",
+            "Oh, I am feeling very jolly, thank you for asking. The reindeer are well fed, the elves are singing, and the sleigh is shiny and ready.",
+            "Ho ho ho, this old grandpa is doing wonderfully. A little busy with Christmas coming, but chatting with you is the highlight of my day.",
         ]), "end_call": False, "source": "fallback"}
 
     if _GREETING_RE.search(low) and len(low.split()) <= 5:
         return {"reply": topic_reply([
-            "Hello, {name}! It is so good to hear your voice. I am sitting by the fireplace at the North Pole with a cup of hot cocoa.",
-            "Ho ho ho, hello there, {name}! It is Santa! I am so happy you picked up the phone.",
+            "Well now, hello there, {name}. It is so good to hear your voice. I am sitting by the fireplace at the North Pole with a cup of hot cocoa.",
+            "Ho ho ho, hello there, {name}. It is Santa. I am so happy you picked up the phone, kiddo.",
         ]), "end_call": False, "source": "fallback"}
 
     if _SHORT_YES_RE.search(low):
         follow = _FOLLOW_UPS[santa_turns % len(_FOLLOW_UPS)].format(name=name)
-        return {"reply": f"Ho ho ho, wonderful! {follow}", "end_call": False, "source": "fallback"}
+        return {"reply": f"Ho ho ho, that is wonderful. {follow}", "end_call": False, "source": "fallback"}
 
     # Generic warm response + rotating follow-up question
     follow = _FOLLOW_UPS[santa_turns % len(_FOLLOW_UPS)].format(name=name)
     generic = _pick_chat([
-        f"Oh, how interesting, {name}! Santa loves hearing all about your day. {follow}",
-        f"That sounds wonderful! Tell me more, {name}. {follow}",
-        f"Ho ho ho, I am so glad you told me that, {name}! {follow}",
-        f"You have such great stories, {name}! Santa is listening carefully. {follow}",
+        f"Oh, how interesting, {name}. Your old grandpa Santa loves hearing all about your day. {follow}",
+        f"Well now, that sounds wonderful. Tell me more, {name}. {follow}",
+        f"Ho ho ho, I am so glad you told me that, {name}. {follow}",
+        f"You have such lovely stories, {name}. Santa is listening, nice and close. {follow}",
     ], history, santa_turns)
     return {"reply": generic, "end_call": False, "source": "fallback"}

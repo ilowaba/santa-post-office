@@ -122,6 +122,9 @@
       micMuted: false,   // microphone muted — no speech capture (Mute toggle)
       captionsOn: true,  // Live Captions panel expanded
       primed: false,     // speechSynthesis primed inside a user gesture (iOS)
+      audioEl: null,     // single reused <audio> element for Santa's neural voice
+      audioPrimed: false,// <audio> unlocked inside a user gesture (iOS Safari)
+      audioUrl: null,    // current blob URL for Santa's MP3
       timerHandle: null,
       startedAt: 0,
       ringHandle: null,
@@ -1078,6 +1081,63 @@
       try { ctx.resume(); } catch (_err) { /* ignore */ }
     }
     primeSpeech();
+    primeSantaAudio();
+  }
+
+  // ------------------------- Santa's neural voice audio --------------------
+
+  // A tiny silent WAV used to unlock the shared <audio> element inside a tap.
+  // iOS Safari only allows later programmatic playback on an element that was
+  // first played during a user gesture (the Answer tap).
+  const SILENT_WAV = 'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
+
+  function ensureSantaAudio() {
+    if (!state.call.audioEl) {
+      try {
+        const audio = new Audio();
+        audio.preload = 'auto';
+        audio.setAttribute('playsinline', '');
+        audio.setAttribute('webkit-playsinline', '');
+        state.call.audioEl = audio;
+      } catch (_err) { return null; }
+    }
+    return state.call.audioEl;
+  }
+
+  function primeSantaAudio() {
+    const audio = ensureSantaAudio();
+    if (!audio || state.call.audioPrimed) return;
+    try {
+      audio.src = SILENT_WAV;
+      const started = audio.play();
+      state.call.audioPrimed = true;
+      const release = () => {
+        try {
+          if (!state.call.speaking && audio.src === SILENT_WAV) {
+            audio.pause();
+            audio.currentTime = 0;
+          }
+        } catch (_err) { /* ignore */ }
+      };
+      if (started && typeof started.then === 'function') {
+        started.then(release).catch(() => { state.call.audioPrimed = false; });
+      }
+      setTimeout(release, 500);
+    } catch (_err) { /* ignore */ }
+  }
+
+  function base64ToBlobUrl(base64, mime) {
+    const binary = atob(String(base64 || ''));
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+    return URL.createObjectURL(new Blob([bytes], { type: mime || 'audio/mpeg' }));
+  }
+
+  function releaseSantaAudioUrl() {
+    if (state.call.audioUrl) {
+      try { URL.revokeObjectURL(state.call.audioUrl); } catch (_err) { /* ignore */ }
+      state.call.audioUrl = null;
+    }
   }
 
   function playChime(ctx, when, freq, duration, peak) {
@@ -1226,16 +1286,23 @@
     if (el.liveCaptionText) el.liveCaptionText.textContent = value;
   }
 
-  // Type Santa's line out word by word while he speaks, like live subtitles.
-  function startLiveCaption(text, who) {
-    if (!el.liveCaption || !state.call.captionsOn) return;
+  // Prepare the Live Caption panel and return the words to reveal one by one.
+  function beginLiveCaption(text, who) {
+    if (!el.liveCaption || !state.call.captionsOn) return [];
     hideLiveCaption();
     const words = String(text || '').trim().split(/\s+/).filter(Boolean);
-    if (!words.length) return;
+    if (!words.length) return [];
     state.call.captionFull = words;
     el.liveCaption.hidden = false;
     el.liveCaption.classList.toggle('is-child', who === 'child');
     setLiveCaptionLabel(who === 'child' ? 'You said' : 'Live Caption');
+    return words;
+  }
+
+  // Type Santa's line out word by word while he speaks, like live subtitles.
+  function startLiveCaption(text, who) {
+    const words = beginLiveCaption(text, who);
+    if (!words.length) return;
     let i = 0;
     if (el.liveCaptionText) el.liveCaptionText.textContent = '';
     state.call.captionTimer = setInterval(() => {
@@ -1264,6 +1331,15 @@
   function cancelSpeech() {
     state.call.speaking = false;
     finishLiveCaption();
+    const audio = state.call.audioEl;
+    if (audio) {
+      try {
+        audio.onended = null;
+        audio.onerror = null;
+        audio.pause();
+        audio.currentTime = 0;
+      } catch (_err) { /* ignore */ }
+    }
     if ('speechSynthesis' in window) {
       try { window.speechSynthesis.cancel(); } catch (_err) { /* ignore */ }
     }
@@ -1272,7 +1348,10 @@
     if (finish) finish();
   }
 
-  function speakSanta(text) {
+  // Speak Santa's line. Order: server Neural TTS audio (a natural, human-
+  // sounding grandpa voice, returned as a base64 MP3) first, then the
+  // browser's built-in speech synthesis only as a last resort.
+  function speakSanta(text, audioPayload) {
     return new Promise((resolve) => {
       const plain = forSpeech(text);
       if (!plain) {
@@ -1281,33 +1360,38 @@
         scheduleAutoListen();
         return;
       }
-      if (!('speechSynthesis' in window) || !state.call.speakerOn) {
-        // No voice available (or Speaker is off): captions still tell the story.
+      if (!state.call.speakerOn) {
+        // Speaker is off: captions still tell the story.
         showLiveCaption(plain, 'santa');
         updateCallStatus();
         resolve();
         scheduleAutoListen();
         return;
       }
-      try { window.speechSynthesis.cancel(); } catch (_err) { /* ignore */ }
-      refreshVoices();
-      const utterance = new SpeechSynthesisUtterance(plain);
-      utterance.lang = 'en-US';
-      utterance.pitch = 0.62; // a jolly grandpa Santa voice
-      utterance.rate = 0.92;  // a touch slower for young listeners
-      utterance.volume = 1;
-      const voice = pickSantaVoice();
-      if (voice) {
-        utterance.voice = voice;
-        utterance.lang = voice.lang || 'en-US';
-      }
+
+      // If an earlier line is somehow still playing, stop it cleanly first.
+      if (state.call.speakFinish) cancelSpeech();
 
       let done = false;
       let safetyTimer = null;
+      let captionTimer = null;
+      let fallbackStarted = false;
+      const clearCaptionTimer = () => {
+        if (captionTimer) { clearInterval(captionTimer); captionTimer = null; }
+      };
       const finish = () => {
         if (done) return;
         done = true;
         if (safetyTimer) clearTimeout(safetyTimer);
+        clearCaptionTimer();
+        const playing = state.call.audioEl;
+        if (playing) {
+          playing.onended = null;
+          playing.onerror = null;
+          try {
+            if (!playing.paused) { playing.pause(); playing.currentTime = 0; }
+          } catch (_err) { /* ignore */ }
+        }
         if (state.call.speakFinish === finish) state.call.speakFinish = null;
         state.call.speaking = false;
         finishLiveCaption();
@@ -1315,20 +1399,98 @@
         resolve();
         scheduleAutoListen();
       };
-      utterance.onend = finish;
-      utterance.onerror = finish;
+
+      // Last-resort fallback: the browser's built-in speech synthesis.
+      const speakWithBrowserVoice = () => {
+        if (fallbackStarted) return true;
+        if (!('speechSynthesis' in window)) return false;
+        fallbackStarted = true;
+        try { window.speechSynthesis.cancel(); } catch (_err) { /* ignore */ }
+        refreshVoices();
+        const utterance = new SpeechSynthesisUtterance(plain);
+        utterance.lang = 'en-US';
+        utterance.pitch = 0.62; // a warm grandpa Santa voice
+        utterance.rate = 0.88;  // unhurried, like a kind 70-year-old grandpa
+        utterance.volume = 1;
+        const voice = pickSantaVoice();
+        if (voice) {
+          utterance.voice = voice;
+          utterance.lang = voice.lang || 'en-US';
+        }
+        utterance.onend = finish;
+        utterance.onerror = finish;
+        startLiveCaption(plain, 'santa');
+        try {
+          window.speechSynthesis.speak(utterance);
+        } catch (_err) {
+          finish();
+          return true;
+        }
+        safetyTimer = setTimeout(finish, Math.min(60000, Math.max(8000, plain.length * 105)));
+        return true;
+      };
 
       state.call.speaking = true;
       state.call.speakFinish = finish;
       updateCallStatus();
-      startLiveCaption(plain, 'santa');
-      try {
-        window.speechSynthesis.speak(utterance);
-      } catch (_err) {
-        finish();
-        return;
+
+      // 1) Server-generated Neural TTS MP3 (edge-tts / OpenAI).
+      const audio = ensureSantaAudio();
+      if (audio && audioPayload && audioPayload.audio_base64) {
+        let url = null;
+        try { url = base64ToBlobUrl(audioPayload.audio_base64, audioPayload.mime); } catch (_err) { url = null; }
+        if (url) {
+          releaseSantaAudioUrl();
+          state.call.audioUrl = url;
+          const words = beginLiveCaption(plain, 'santa');
+          let shown = 0;
+          if (el.liveCaptionText) el.liveCaptionText.textContent = '';
+          const syncCaption = () => {
+            const dur = audio.duration;
+            if (!isFinite(dur) || dur <= 0 || !words.length) return;
+            const ratio = Math.max(0, Math.min(1, audio.currentTime / dur));
+            const target = Math.min(words.length, Math.max(1, Math.ceil((ratio * 0.96 + 0.04) * words.length)));
+            if (target !== shown) {
+              shown = target;
+              if (el.liveCaptionText) el.liveCaptionText.textContent = words.slice(0, shown).join(' ');
+            }
+          };
+          captionTimer = setInterval(syncCaption, 100);
+          audio.onended = finish;
+          audio.onerror = () => {
+            if (done) return;
+            clearCaptionTimer();
+            audio.onended = null;
+            audio.onerror = null;
+            try { audio.pause(); } catch (_err) { /* ignore */ }
+            if (!speakWithBrowserVoice()) finish();
+          };
+          try { audio.src = url; audio.load(); } catch (_err) { /* play() handles it */ }
+          let played = null;
+          try { played = audio.play(); } catch (_err) { played = null; }
+          if (played && typeof played.then === 'function') {
+            played.then(() => {
+              if (!done) safetyTimer = setTimeout(finish, Math.min(90000, Math.max(14000, plain.length * 135)));
+            }).catch(() => {
+              if (done) return;
+              clearCaptionTimer();
+              audio.onended = null;
+              audio.onerror = null;
+              if (!speakWithBrowserVoice()) finish();
+            });
+          } else {
+            safetyTimer = setTimeout(finish, Math.min(90000, Math.max(14000, plain.length * 135)));
+          }
+          return;
+        }
       }
-      safetyTimer = setTimeout(finish, Math.min(60000, Math.max(8000, plain.length * 95)));
+
+      // 2) Last-resort fallback: the browser's built-in speech synthesis.
+      if (!speakWithBrowserVoice()) {
+        // No voice available at all: captions still tell the story.
+        showLiveCaption(plain, 'santa');
+        finish();
+      }
     });
   }
 
@@ -1617,6 +1779,7 @@
     stopCallTimer();
     stopRingtone();
     cancelSpeech();
+    releaseSantaAudioUrl();
     hideLiveCaption();
     if (state.call.recognition) {
       try { state.call.recognition.abort(); } catch (_err) { /* ignore */ }
@@ -1653,6 +1816,7 @@
     state.call.captionsOn = true;
     state.call.autoListen = true;
     state.call.listenRetries = 0;
+    state.call.audioPrimed = false; // re-unlock the <audio> element on the Answer tap
     el.incomingChild.textContent = `${letter.child_name}, Santa is calling you!`;
     el.callIncoming.hidden = false;
     el.callTalking.hidden = true;
@@ -1671,20 +1835,27 @@
     // Must run inside the tap/click gesture so iOS Safari unlocks audio.
     unlockAudio();
     stopRingtone();
+
+    // Switch to the active call screen right away — Santa's natural voice
+    // (Neural TTS MP3) is prepared by the server while we say "Connecting…".
+    state.call.phase = 'talking';
+    state.call.sending = true; // keep mic/send disabled while connecting
+    el.callIncoming.hidden = true;
+    el.callEnded.hidden = true;
+    el.callTalking.hidden = false;
+    el.callChat.replaceChildren();
+    if (el.callStatus) el.callStatus.textContent = 'Connecting to the North Pole…';
+    startCallTimer();
+    hideLiveCaption();
+    updateMicUi();
+
     try {
       const res = await api('/api/call/start', { method: 'POST', body: { letter_id: letter.id, phone } });
       state.call.letter = res.letter;
       state.call.messages = (res.messages || []).slice();
-      state.call.phase = 'talking';
       state.call.autoListen = true;
       state.call.listenRetries = 0;
-      el.callIncoming.hidden = true;
-      el.callEnded.hidden = true;
-      el.callTalking.hidden = false;
-      el.callChat.replaceChildren();
       state.call.messages.forEach((message) => appendCallBubble(message.role, message.content, false));
-      startCallTimer();
-      hideLiveCaption();
       setChatBusy(false);
       updateMicUi();
       updateCallStatus();
@@ -1692,15 +1863,17 @@
 
       const last = state.call.messages[state.call.messages.length - 1];
       if (res.new_greeting && last && last.role === 'santa') {
-        await speakSanta(last.content);
+        await speakSanta(last.content, res.greeting_audio || null);
       } else {
         scheduleAutoListen();
       }
       updateCallStatus();
     } catch (err) {
       stopRingtone();
-      toast(err.message, 'error');
+      state.call.sending = false;
+      updateMicUi();
       state.call.phase = 'idle';
+      toast(err.message, 'error');
       el.callOverlay.hidden = true;
       document.body.classList.remove('call-open');
       if (err.code === 'CALL_FINISHED' && phone) loadCallList(phone, { silent: true });
@@ -1727,7 +1900,7 @@
       const isFinal = !!(res.end_call || res.status === 'completed');
       if (isFinal) state.call.autoListen = false;
       setChatBusy(false);
-      await speakSanta(res.reply);
+      await speakSanta(res.reply, res.audio || null);
       if (isFinal) {
         showCallEnded('Santa waved goodbye. Merry Christmas! 🎄');
         return;

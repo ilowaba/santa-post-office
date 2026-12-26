@@ -25,6 +25,7 @@ from collections import defaultdict, deque
 from flask import Flask, current_app, jsonify, render_template, request, Response
 
 import santa_ai
+import tts
 import voice_call
 from db import (
     DAILY_CALL_LIMIT_MESSAGE,
@@ -114,11 +115,13 @@ def build_default_config() -> dict:
         "RATE_LIMIT_LETTERS_PER_HOUR": int(_env_float("RATE_LIMIT_LETTERS_PER_HOUR", 30)),
         "RATE_LIMIT_LOOKUPS_PER_MINUTE": int(_env_float("RATE_LIMIT_LOOKUPS_PER_MINUTE", 120)),
         "RATE_LIMIT_CHAT_PER_MINUTE": int(_env_float("RATE_LIMIT_CHAT_PER_MINUTE", 180)),
+        "RATE_LIMIT_TTS_PER_MINUTE": int(_env_float("RATE_LIMIT_TTS_PER_MINUTE", 90)),
         "MAX_CHILD_NAME": 30,
         "MAX_AGE_LENGTH": 3,
         "MIN_LETTER_LENGTH": 5,
         "MAX_LETTER_LENGTH": 1000,
         "MAX_CHAT_MESSAGE": 500,
+        "MAX_TTS_TEXT": tts.MAX_TEXT_CHARS,
     }
 
 
@@ -210,6 +213,17 @@ def _friendly_call_error(raw: str | None) -> str | None:
     )
 
 
+def _santa_voice_payload(text: str | None) -> dict | None:
+    """Synthesize Santa's spoken line. Never raises: None → browser voice fallback."""
+    if not text:
+        return None
+    try:
+        return tts.synthesize_payload(text)
+    except Exception as exc:  # noqa: BLE001 - TTS must never break a call
+        log.warning("Santa voice synthesis failed: %s", exc)
+        return None
+
+
 def _call_mode_fields() -> dict:
     """Feature flags describing how Santa's calls are delivered."""
     pstn = voice_call.pstn_enabled()
@@ -293,6 +307,7 @@ def create_app(config: dict | None = None) -> Flask:
         "letters": SlidingWindowLimiter(flask_app.config["RATE_LIMIT_LETTERS_PER_HOUR"], 3600),
         "lookup": SlidingWindowLimiter(flask_app.config["RATE_LIMIT_LOOKUPS_PER_MINUTE"], 60),
         "chat": SlidingWindowLimiter(flask_app.config["RATE_LIMIT_CHAT_PER_MINUTE"], 60),
+        "tts": SlidingWindowLimiter(flask_app.config["RATE_LIMIT_TTS_PER_MINUTE"], 60),
     }
 
     register_routes(flask_app)
@@ -328,6 +343,7 @@ def register_routes(flask_app: Flask) -> None:
             "app": "Santa's Post Office",
             "demo_enabled": bool(cfg["DEMO_ENABLED"]),
             "openai_enabled": santa_ai.openai_enabled(),
+            "tts": tts.status_info(),
             **_call_mode_fields(),
             "max_letter_length": cfg["MAX_LETTER_LENGTH"],
             "min_letter_length": cfg["MIN_LETTER_LENGTH"],
@@ -526,11 +542,17 @@ def register_routes(flask_app: Flask) -> None:
             messages = db.get_messages(letter["id"])
             new_greeting = True
 
+        last_santa = next((m for m in reversed(messages) if m["role"] == "santa"), None)
+        greeting_audio = (
+            _santa_voice_payload(last_santa["content"]) if (new_greeting and last_santa) else None
+        )
+
         return jsonify({
             "ok": True,
             "letter": letter_view(letter),
             "messages": [message_view(m) for m in messages],
             "new_greeting": new_greeting,
+            "greeting_audio": greeting_audio,
         })
 
     @flask_app.post("/api/call/chat")
@@ -582,9 +604,39 @@ def register_routes(flask_app: Flask) -> None:
             "reply": reply,
             "end_call": end_call,
             "source": result.get("source", "fallback"),
+            "audio": _santa_voice_payload(reply),
             "status": updated["status"],
             "letter": letter_view(updated),
         })
+
+    @flask_app.post("/api/call/tts")
+    def call_tts():
+        """Synthesize a line in Santa's warm grandpa voice (base64 MP3)."""
+        if rate_limited("tts"):
+            return error_response(
+                429, "RATE_LIMITED",
+                "Santa's voice needs a little rest. Please try again in a moment.",
+            )
+        cfg = current_app.config
+        data = json_body()
+        text = str(data.get("text") or "").strip()
+        if not text:
+            return error_response(400, "VALIDATION", "Please say something for Santa to read first.")
+        if len(text) > cfg["MAX_TTS_TEXT"]:
+            return error_response(
+                400, "VALIDATION",
+                f"Santa's voice line can be up to {cfg['MAX_TTS_TEXT']} characters long.",
+            )
+        payload = _santa_voice_payload(text)
+        if not payload:
+            return jsonify({
+                "ok": True,
+                "available": False,
+                "provider": "none",
+                "audio_base64": None,
+                "message": "Santa's neural voice is unavailable right now; the browser voice will be used.",
+            })
+        return jsonify({"ok": True, "available": True, **payload})
 
     @flask_app.post("/api/call/end")
     def call_end():

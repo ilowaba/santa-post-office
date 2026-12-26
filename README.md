@@ -5,7 +5,7 @@ A standalone, production-ready web app where children write a letter to Santa an
 - **💌 Letter reply — Santa's Mailbox**: Santa writes a personalised, *handwritten-style* reply letter (with a postmark, postage stamp, and crimson wax seal) that appears in the child's mailbox.
 - **📞 Santa's Call (free in-app voice call)**: Santa "calls" the child **right inside the app**—a smartphone-style incoming-call screen with a gentle jingle, green **Answer** / red **Decline**, live call timer, animated speaking/listening indicator, **Mute** (microphone), **Speaker** (Santa's voice), collapsible **Live Captions**, a one-tap **Tap to speak** voice button and a typed fallback. No phone charges and no Twilio needed. In normal mode calling is limited to **one call per phone number per day** ("Santa is extra busy getting gifts ready—only 1 phone call per day is available!"); **demo mode is unlimited**.
 
-It runs with **zero API keys** and **zero phone bills**: Santa's replies and conversation use a rich, keyword-aware English Santa persona, and the call is a free in-app voice call (Web Speech API — speech synthesis in a warm Santa voice, speech recognition with hands-free auto-listen, live captions, or typing as a fallback). Add an OpenAI key for even smarter writing. Real Twilio PSTN phone calls are an **opt-in extra** that only switches on with `ENABLE_TWILIO_PSTN=true` plus Twilio credentials.
+It runs with **zero API keys** and **zero phone bills**: Santa's replies and conversation use a rich, keyword-aware English Santa persona — a kind, gentle, unhurried **70-year-old American grandfather** — and his voice is a real human-sounding **Neural TTS** generated on the server (`edge-tts`, Microsoft neural voices, free and keyless; OpenAI TTS `gpt-4o-mini-tts` is used automatically when `OPENAI_API_KEY` is set). Speech recognition, hands-free auto-listen, live captions and typing are the browser side; the old robotic browser `speechSynthesis` is kept only as a last-resort fallback. Add an OpenAI key for even smarter writing. Real Twilio PSTN phone calls are an **opt-in extra** that only switches on with `ENABLE_TWILIO_PSTN=true` plus Twilio credentials.
 
 ---
 
@@ -15,7 +15,7 @@ It runs with **zero API keys** and **zero phone bills**: Santa's replies and con
 |---|---|
 | **Write a Letter** | Child's name, optional age, parent's phone number, the letter (on lined letter paper), and a choice of *Letter reply* or *Santa's call*. Clear notice that calls are limited to 1 per phone number per day. |
 | **Santa's Mailbox** | Look up by phone number. Shows every letter with a live countdown ("Santa's reply arrives in about 23 min"), a progress bar, and an automatic refresh when the hour is up (or sooner). Delivered letters open as a full handwritten letter card. |
-| **Santa's Call** | Lists call requests: scheduled (countdown), ringing, or completed (with a saved transcript). The **free in-app voice call** shows a full-screen phone-style incoming call (Santa avatar, "North Pole · Free Voice Call", synthesized Web Audio jingle, green Answer / red Decline), then the active call screen: live timer (`00:00`), animated speaking/listening rings + voice bars ("Santa is speaking…" / "Listening to you…"), **Mute** mic, **Speaker** voice toggle, collapsible **Live Captions** (live subtitles of Santa's line), **Tap to speak** voice input with hands-free auto-listen after Santa finishes (`en-US`), **End Call**, and a typed fallback. |
+| **Santa's Call** | Lists call requests: scheduled (countdown), ringing, or completed (with a saved transcript). The **free in-app voice call** shows a full-screen phone-style incoming call (Santa avatar, "North Pole · Free Voice Call", synthesized Web Audio jingle, green Answer / red Decline), then the active call screen: live timer (`00:00`), animated speaking/listening rings + voice bars ("Santa is speaking…" / "Listening to you…"), **Mute** mic, **Speaker** voice toggle, collapsible **Live Captions** (live subtitles of Santa's line), **Tap to speak** voice input with hands-free auto-listen after Santa finishes (`en-US`), **End Call**, and a typed fallback. **Santa's voice**: a warm, slow, kind 70-year-old American grandpa — `en-US-AndrewNeural` at `rate=-12%`, `pitch=-8Hz` (~111 Hz, ~164 wpm), synthesized on the server as MP3 and played through one reused `<audio>` element unlocked on the Answer tap (iOS Safari-safe). |
 | **Demo / test mode** | A clearly labelled toggle on the form ("Skip the 1-hour wait") plus "⚡ Get it now (demo)" / "⚡ Ring now (demo)" buttons for pending items, so the whole flow can be experienced instantly. **Demo-mode calls are unlimited** (no 1-per-day limit and they never consume the real daily call). Disable with `DEMO_MODE=false`. |
 | **Delivery engine** | Letters and calls are scheduled 1–55 minutes ahead (always ≤ 1 hour). A background thread delivers them on time; API reads also process due items so the mailbox is always correct even without the thread. |
 | **Real phone calls (opt-in)** | Twilio Voice outbound call + TwiML webhooks (`en-US`) driving a spoken, turn-by-turn conversation with `santa_ai.chat_reply`. Off by default — requires `ENABLE_TWILIO_PSTN=true` **and** Twilio credentials. |
@@ -74,6 +74,18 @@ Child ──POST /api/letters──▶ Flask ──▶ SQLite (status = schedule
 
 ---
 
+## 🎙 Santa's voice (Neural TTS)
+
+Santa sounds like a warm, unhurried, deeply kind **70-year-old American grandfather** — never like a robotic browser voice:
+
+1. **OpenAI TTS** (`gpt-4o-mini-tts`, voice `ash`, speed `0.92`) with the instruction *"Speak as Santa Claus: a warm, gentle, unhurried 70-year-old American grandfather…"* — used automatically when `OPENAI_API_KEY` is set.
+2. **edge-tts** (Microsoft Neural voices, free, no API key) — the default. Tuned to `en-US-AndrewNeural` (Conversation · Warm, Authentic, Honest) with `rate="-12%"` and `pitch="-8Hz"`: ~111 Hz median pitch and ~164 wpm — deep, slow, gentle and natural.
+3. **Browser `speechSynthesis`** (lower pitch, slower rate) — only as a last-resort fallback if both providers fail.
+
+The MP3 is returned as base64 inside `/api/call/start` (`greeting_audio`) and `/api/call/chat` (`audio`) — no filesystem, no extra round-trip — and played through one reused `<audio>` element that is unlocked silently inside the **Answer** tap (iOS Safari autoplay policy). Live Captions follow the audio's real playback progress; **Speaker** mutes it; **End Call** stops it instantly; listening starts automatically when the audio ends. Synthesized lines are cached in memory (LRU, 64 lines) so repeats are instant.
+
+---
+
 ## 🔧 Configuration (`.env`)
 
 Copy `.env.example` to `.env`. Every key is optional.
@@ -89,9 +101,17 @@ Copy `.env.example` to `.env`. Every key is optional.
 | `SCHEDULER_INTERVAL` | `15` | Scheduler tick in seconds. |
 | `DEMO_MODE` | `true` | Show the Demo / test mode toggle and instant-delivery buttons (demo calls are unlimited). Set `false` for launch. |
 | `DAY_RESET_TIMEZONE` | `Asia/Seoul` | Where midnight resets the daily 1-call limit (e.g. `America/New_York`, `UTC`). |
-| `OPENAI_API_KEY` | *(empty)* | Enables OpenAI-written replies & conversation. |
+| `OPENAI_API_KEY` | *(empty)* | Enables OpenAI-written replies & conversation, and switches Santa's voice to OpenAI TTS (`gpt-4o-mini-tts`). |
 | `OPENAI_MODEL` | `gpt-4o-mini` | OpenAI model name. |
 | `OPENAI_BASE_URL` | `https://api.openai.com/v1` | For OpenAI-compatible endpoints (Azure proxies, etc.). |
+| `TTS_PROVIDER` | `auto` | Santa's voice engine: `auto` (OpenAI TTS when `OPENAI_API_KEY` is set, else free `edge-tts`), `edge`, `openai`, or `off` (browser voice only). |
+| `EDGE_TTS_VOICE` | `en-US-AndrewNeural` | edge-tts voice — warm, authentic US male (70s grandpa). Try `en-US-ChristopherNeural` or `en-US-BrianNeural` for a different flavour. |
+| `EDGE_TTS_RATE` | `-12%` | Speaking rate — gently unhurried (~164 wpm). |
+| `EDGE_TTS_PITCH` | `-8Hz` | Pitch — deeper grandpa register (~111 Hz) without distortion. |
+| `OPENAI_TTS_MODEL` | `gpt-4o-mini-tts` | OpenAI TTS model (supports natural-language tone `instructions`). |
+| `OPENAI_TTS_VOICE` | `ash` | OpenAI TTS voice (warm US male; `onyx` is deeper). |
+| `OPENAI_TTS_SPEED` | `0.92` | OpenAI TTS speed — slowed a little for a grandpa feel. |
+| `RATE_LIMIT_TTS_PER_MINUTE` | `90` | `/api/call/tts` voice lines per IP per minute. |
 | `ENABLE_TWILIO_PSTN` | `false` | Set to `true` to opt in to real Twilio **PSTN** phone calls (requires the three Twilio credentials below). When unset/false the free in-app voice call is always used, even if `TWILIO_*` env vars exist. |
 | `TWILIO_ACCOUNT_SID` / `TWILIO_AUTH_TOKEN` / `TWILIO_PHONE_NUMBER` | *(empty)* | Twilio credentials for the opt-in PSTN phone call. `TWILIO_PHONE_NUMBER` in `+1…` format. |
 | `TWILIO_VOICE` | `Polly.Matthew` | Twilio `<Say>` voice (US English male — a jolly Santa). |
@@ -107,7 +127,7 @@ Copy `.env.example` to `.env`. Every key is optional.
 
 ## ☎️ Real phone calls with Twilio (opt-in, off by default)
 
-**By default every Santa call is the free in-app voice call** — no phone network, no Twilio, no per-minute charges. The app uses `/api/call/start`, `/api/call/chat` and `/api/call/end` with Web Speech synthesis + speech recognition in the browser.
+**By default every Santa call is the free in-app voice call** — no phone network, no Twilio, no per-minute charges. The app uses `/api/call/start`, `/api/call/chat` and `/api/call/end` with server-side Neural TTS (a human-sounding grandpa voice) + speech recognition in the browser.
 
 Twilio PSTN calling is an explicit opt-in: it only activates when **both** `ENABLE_TWILIO_PSTN=true` **and** the Twilio credentials are set. Leftover `TWILIO_*` environment variables (for example on Render from an earlier setup) never turn paid phone calls on by themselves — `/api/health` reports `call_mode: "in_app"`, `pstn_enabled: false` in that case.
 
@@ -181,12 +201,13 @@ All JSON endpoints expect/return `application/json`. User text is plain text.
 | Method & path | Description |
 |---|---|
 | `GET /` | The web app. |
-| `GET /api/health` | Feature flags: `demo_enabled`, `openai_enabled`, `call_mode` (`in_app` \| `phone`), `pstn_enabled`, `in_app_call_free`, `twilio_configured`, limits. |
+| `GET /api/health` | Feature flags: `demo_enabled`, `openai_enabled`, `tts` (provider, voice, rate, pitch), `call_mode` (`in_app` \| `phone`), `pstn_enabled`, `in_app_call_free`, `twilio_configured`, limits. |
 | `POST /api/letters` | Create a letter. Body: `child_name`, `age` (optional), `phone`, `letter_text` (5–1000 chars), `delivery_type` (`letter` \| `call`), `demo` (bool). → `201 {letter, demo_applied, message}`. Errors: `400 VALIDATION/INVALID_PHONE`, `429 DAILY_CALL_LIMIT`, `429 RATE_LIMITED`. |
 | `GET /api/mailbox?phone=…` | Letters for the phone number, `call_used_today`, `phone_masked`, `demo_enabled`, `call_mode`, `pstn_enabled`, `twilio_configured`. Delivers due items for that phone. |
 | `POST /api/letters/<id>/deliver-now` | Demo only: deliver a scheduled letter/call immediately. Body: `{phone}`. `403 DEMO_DISABLED` if demo mode is off. |
-| `POST /api/call/start` | Start/continue the free in-app voice call. Body: `{letter_id, phone}`. Returns `messages` (history) and `new_greeting`. `409 CALL_NOT_READY / CALL_FINISHED`. |
-| `POST /api/call/chat` | Child's turn in the call. Body: `{letter_id, phone, message}` → `{reply, end_call, status, source}`. When `end_call` is true the call is marked `completed`. |
+| `POST /api/call/start` | Start/continue the free in-app voice call. Body: `{letter_id, phone}`. Returns `messages` (history), `new_greeting`, and `greeting_audio` (`{audio_base64, mime, provider, voice}` MP3 for the new greeting, or `null` if TTS is unavailable). `409 CALL_NOT_READY / CALL_FINISHED`. |
+| `POST /api/call/chat` | Child's turn in the call. Body: `{letter_id, phone, message}` → `{reply, audio, end_call, status, source}`. `audio` is Santa's Neural TTS MP3 (base64) for the reply, or `null`. When `end_call` is true the call is marked `completed`. |
+| `POST /api/call/tts` | Synthesize a line in Santa's grandpa voice. Body: `{text}` → `{ok, available, audio_base64, mime: "audio/mpeg", provider, voice, cached}`. When unavailable, returns `200 {available: false}` so the browser voice can take over. |
 | `POST /api/call/end` | End the call. Body: `{letter_id, phone}` → `{letter, messages}`. |
 | `GET /api/call/history?letter_id=…&phone=…` | Saved transcript for a call. |
 | `POST/GET /api/twilio/voice?token=…` | TwiML greeting + `<Gather>` (Twilio webhook). |
@@ -210,7 +231,7 @@ python3 -m unittest -v test_app.py
 python3 -m unittest discover -v
 ```
 
-The suite (51 tests, no network needed) uses Flask's test client and a temporary SQLite database, covering:
+The suite (77 tests, no network needed) uses Flask's test client and a temporary SQLite database, covering:
 
 - page/health endpoints and validation errors
 - phone normalisation (US, Korean, international) and masked output
@@ -228,6 +249,9 @@ The suite (51 tests, no network needed) uses Flask's test client and a temporary
 - mocked Twilio outbound call placement on demo and on schedule (once only, failure fallback)
 - rate limits
 - built-in Santa persona (letter analysis, personalised letter, context-aware chat) and OpenAI-unreachable fallback
+- 70-year-old American grandpa persona (prompt rules, fallback greeting and chat voice, no emojis for TTS)
+- server Neural TTS: provider selection (edge by default, OpenAI when a key is set, `off`), tuned grandpa voice settings, retries, cache, base64 payload, OpenAI `instructions`, edge fallback
+- TTS API: `greeting_audio` on `/api/call/start`, `audio` on `/api/call/chat`, `POST /api/call/tts`, graceful browser-voice fallback when TTS fails, validation and rate limit
 
 ---
 
@@ -237,12 +261,13 @@ The suite (51 tests, no network needed) uses Flask's test client and a temporary
 santa-letter-app/
 ├── app.py              # Flask app factory, routes, rate limiting, Twilio webhooks
 ├── db.py               # SQLite layer, phone normalisation, atomic daily call limit
-├── santa_ai.py         # Santa's handwritten letters & real-time chat (OpenAI + English fallback)
+├── santa_ai.py         # Santa's handwritten letters & real-time chat (OpenAI + English grandpa fallback)
+├── tts.py              # Santa's Neural TTS voice (edge-tts default / OpenAI TTS) — 70s grandpa tuning
 ├── voice_call.py       # Opt-in Twilio PSTN call placement + TwiML builders (en-US)
 ├── scheduler.py        # Delivery engine + background scheduler thread (file-locked)
 ├── templates/index.html
 ├── static/style.css    # North Pole Post Office theme (pine, cream paper, wax seal, gold)
-├── static/app.js       # Tabs, forms, mailbox, letter card, free in-app voice call (Web Speech API)
+├── static/app.js       # Tabs, forms, mailbox, letter card, free in-app voice call (Neural TTS audio + Web Speech recognition)
 ├── test_app.py         # unittest suite
 ├── requirements.txt
 ├── .env.example
@@ -272,7 +297,7 @@ Fonts (Google Fonts, English handwriting): **Caveat** for letter body, **Dancing
 |---|---|
 | No ringtone when the call screen opens | Browsers block audio until you interact with the page. Tap anywhere once or press **Answer** to unlock audio and hear the jingle and Santa's voice; the visual ringing screen always works. |
 | 🎤 button says voice is unavailable | Your browser lacks Web Speech recognition (e.g. Firefox). Use Chrome/Edge/Safari, or simply **type** replies — Santa answers in text. |
-| Santa's voice is silent | Check the **Speaker** toggle, your device volume, and that an **English** voice is installed in your OS/browser. Speech synthesis also needs a user interaction first (tap Answer). |
+| Santa's voice is silent | Check the **Speaker** toggle and your device volume (on iPhone, the side mute switch silences web audio too). Santa's voice is a server-generated MP3 — `/api/health` → `tts.available` should be `true`; if `edge-tts` cannot be reached the app automatically falls back to the browser's English voice, which needs a tap on **Answer** first. |
 | No phone call arrives | By design: Santa's call is the **free in-app call** — it rings inside the app. Real phone calls only happen if you set `ENABLE_TWILIO_PSTN=true` plus Twilio credentials. |
 | Microphone permission denied | Allow microphone access for the site, or keep typing your replies. |
 | Twilio says the call can't connect | Check `PUBLIC_BASE_URL` is the public HTTPS URL, the Twilio number is voice-capable, trial accounts have verified the destination number, and `TWILIO_PHONE_NUMBER` is in `+1…` format. See the server log for the Twilio error message. |
