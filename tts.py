@@ -66,16 +66,16 @@ SANTA_TTS_INSTRUCTIONS = (
 
 MIME_TYPE = "audio/mpeg"
 MAX_TEXT_CHARS = 1500
-EDGE_TIMEOUT_SECONDS = 11.0       # per hedged round (after the first audio arrives)
-EDGE_FIRST_AUDIO_TIMEOUT = 6.0    # a stalled connection fails fast
-EDGE_HEDGE_DELAY = 1.6            # start a second parallel stream if the first is slow
+EDGE_TIMEOUT_SECONDS = 13.0       # per hedged round (after the first audio arrives)
+EDGE_FIRST_AUDIO_TIMEOUT = 9.0    # a stalled connection fails fast
+EDGE_HEDGE_DELAY = 1.8            # start a second parallel stream if the first is slow
 EDGE_ATTEMPTS = 1                 # hedged rounds per line
 OPENAI_TIMEOUT_SECONDS = 24.0
 CACHE_LIMIT = 64
 # Circuit breaker: after a few failed lines in a row, skip the network for a
 # minute so calls switch to the browser voice immediately instead of stalling.
 BREAKER_THRESHOLD = 3
-BREAKER_COOLDOWN_SECONDS = 60.0
+BREAKER_COOLDOWN_SECONDS = 45.0
 
 
 def _env(name: str, default: str = "") -> str:
