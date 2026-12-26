@@ -11,6 +11,8 @@ import tempfile
 import unittest
 import urllib.error
 import base64
+import asyncio
+import time
 from datetime import timedelta
 from unittest import mock
 
@@ -1227,12 +1229,15 @@ class TtsModuleTests(unittest.TestCase):
         env.update(extra)
         return env
 
-    def _edge_fake(self, calls=None, fail_times=0):
-        state = {"fail": fail_times}
+    def _edge_fake(self, calls=None, fail_times=0, stall_first=0.0):
+        state = {"fail": fail_times, "calls": 0}
 
-        async def fake_stream(text, voice, rate, pitch):
+        async def fake_stream(text, voice, rate, pitch, first_audio_timeout=None):
+            state["calls"] += 1
             if calls is not None:
                 calls.append({"text": text, "voice": voice, "rate": rate, "pitch": pitch})
+            if stall_first and state["calls"] == 1:
+                await asyncio.sleep(stall_first)
             if state["fail"] > 0:
                 state["fail"] -= 1
                 raise ConnectionError("service closed the connection")
@@ -1316,15 +1321,18 @@ class TtsModuleTests(unittest.TestCase):
         self.assertEqual(calls[0]["rate"], "-16%")
         self.assertEqual(calls[0]["pitch"], "-10Hz")
 
-    def test_edge_retries_once_after_a_service_error(self):
+    def test_slow_edge_connection_is_hedged_with_a_parallel_attempt(self):
         calls = []
         env = self._env_without("OPENAI_API_KEY", "TTS_PROVIDER")
         with mock.patch.dict(os.environ, env, clear=True), \
-                mock.patch("tts._edge_stream", new=self._edge_fake(calls, fail_times=1)), \
-                mock.patch("tts.time.sleep"):
+                mock.patch("tts._edge_stream", new=self._edge_fake(calls, stall_first=5.0)), \
+                mock.patch.object(tts, "EDGE_HEDGE_DELAY", 0.05):
+            started = time.time()
             result = tts.synthesize("Hello there, kiddo.")
+            elapsed = time.time() - started
         self.assertEqual(result["provider"], "edge")
         self.assertEqual(len(calls), 2)
+        self.assertLess(elapsed, 2.0)
 
     def test_edge_failure_returns_none_so_browser_voice_can_take_over(self):
         calls = []
@@ -1344,7 +1352,9 @@ class TtsModuleTests(unittest.TestCase):
             for _ in range(tts.BREAKER_THRESHOLD):
                 self.assertIsNone(tts.synthesize("Hello there, kiddo."))
             attempts_before = len(calls)
-            self.assertEqual(attempts_before, tts.BREAKER_THRESHOLD * tts.EDGE_ATTEMPTS)
+            # Each failed line tries two hedged connections (the first fails fast,
+            # which immediately launches the hedge).
+            self.assertEqual(attempts_before, tts.BREAKER_THRESHOLD * 2)
             # While the breaker is open, no network attempt is made.
             self.assertIsNone(tts.synthesize("Hello there, kiddo."))
             self.assertEqual(len(calls), attempts_before)

@@ -66,9 +66,10 @@ SANTA_TTS_INSTRUCTIONS = (
 
 MIME_TYPE = "audio/mpeg"
 MAX_TEXT_CHARS = 1500
-EDGE_TIMEOUT_SECONDS = 10.0       # per attempt (after the first audio arrives)
-EDGE_FIRST_AUDIO_TIMEOUT = 6.0    # a stalled connection fails fast and retries
-EDGE_ATTEMPTS = 2
+EDGE_TIMEOUT_SECONDS = 11.0       # per hedged round (after the first audio arrives)
+EDGE_FIRST_AUDIO_TIMEOUT = 6.0    # a stalled connection fails fast
+EDGE_HEDGE_DELAY = 1.6            # start a second parallel stream if the first is slow
+EDGE_ATTEMPTS = 1                 # hedged rounds per line
 OPENAI_TIMEOUT_SECONDS = 24.0
 CACHE_LIMIT = 64
 # Circuit breaker: after a few failed lines in a row, skip the network for a
@@ -317,12 +318,14 @@ async def _edge_stream(
 
 
 def _synthesize_edge(text: str, settings: dict, timeout: float = EDGE_TIMEOUT_SECONDS) -> bytes:
-    """Run edge-tts on the background loop with a timeout and one retry."""
+    """Run edge-tts on the background loop with a timeout and hedged retry."""
     voice, rate, pitch = settings["voice"], settings["rate"], settings["pitch"]
     last_error: Exception | None = None
     for attempt in range(EDGE_ATTEMPTS):
         loop = _get_loop()
-        future = asyncio.run_coroutine_threadsafe(_edge_stream(text, voice, rate, pitch), loop)
+        future = asyncio.run_coroutine_threadsafe(
+            _hedged_edge_stream(text, voice, rate, pitch), loop
+        )
         try:
             audio = future.result(timeout=timeout)
         except TimeoutError as exc:
@@ -340,6 +343,74 @@ def _synthesize_edge(text: str, settings: dict, timeout: float = EDGE_TIMEOUT_SE
         if attempt + 1 < EDGE_ATTEMPTS:
             time.sleep(0.4)
     raise RuntimeError(f"edge-tts failed: {last_error}")
+
+
+async def _hedged_edge_stream(
+    text: str,
+    voice: str,
+    rate: str,
+    pitch: str,
+    *,
+    first_audio_timeout: float | None = None,
+    hedge_delay: float | None = None,
+) -> bytes:
+    """One edge stream, plus a parallel hedge if it stays silent too long.
+
+    The free Microsoft endpoint sometimes accepts a connection and then sits
+    silent. Rather than waiting on it, a second stream starts after
+    ``hedge_delay`` seconds; whichever finishes first wins and the other is
+    cancelled.
+    """
+    if first_audio_timeout is None:
+        first_audio_timeout = EDGE_FIRST_AUDIO_TIMEOUT
+    if hedge_delay is None:
+        hedge_delay = EDGE_HEDGE_DELAY
+    loop = asyncio.get_running_loop()
+    results: asyncio.Queue = asyncio.Queue()
+    tasks: list[asyncio.Task] = []
+    launched = 0
+
+    async def run_one() -> None:
+        try:
+            audio = await _edge_stream(text, voice, rate, pitch, first_audio_timeout)
+        except Exception:  # noqa: BLE001 - reported as an empty result
+            audio = None
+        results.put_nowait(audio or None)
+
+    def launch() -> None:
+        nonlocal launched
+        launched += 1
+        tasks.append(asyncio.create_task(run_one()))
+
+    launch()
+    hedge_handle = loop.call_later(hedge_delay, launch)
+    finished = 0
+    try:
+        while True:
+            timeout = None
+            if launched < 2:
+                timeout = max(0.01, hedge_handle.when() - loop.time())
+            try:
+                if timeout is None:
+                    audio = await results.get()
+                else:
+                    audio = await asyncio.wait_for(results.get(), timeout=timeout)
+            except TimeoutError:
+                continue  # the hedge timer fires and starts the second stream
+            finished += 1
+            if audio:
+                return audio
+            if finished >= 2:
+                break
+            if launched < 2:
+                # The first stream failed early: start the hedge right away.
+                hedge_handle.cancel()
+                launch()
+        raise RuntimeError("all edge-tts attempts failed")
+    finally:
+        hedge_handle.cancel()
+        for task in tasks:
+            task.cancel()
 
 
 # ---------------------------------------------------------------------------
