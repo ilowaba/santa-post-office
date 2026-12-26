@@ -8,7 +8,5 @@ services:
     envVars:
       - key: PYTHON_VERSION
         value: 3.12.1
-      - key: DEMO_MODE
-        value: "true"
       - key: RATE_LIMIT_ENABLED
         value: "true"

@@ -1,9 +1,8 @@
-"""SQLite storage layer for Santa's Post Office.
+"""SQLite storage layer for Santa's Post Office (letters only).
 
 Tables
 ------
-letters        one row per letter / phone-call request
-call_messages  conversation transcript for real-time Santa phone calls
+letters   one row per child's letter to Santa
 
 All timestamps are stored as UTC ISO-8601 strings ("YYYY-MM-DDTHH:MM:SSZ")
 so they compare correctly both in SQL and Python.
@@ -21,10 +20,10 @@ DEFAULT_DAY_TIMEZONE = "Asia/Seoul"
 
 
 def day_timezone():
-    """Timezone whose midnight resets the daily "1 call per day" limit.
+    """Timezone used for the mailbox's "today" label.
 
-    Defaults to Asia/Seoul (KST) as specified in the original brief; set
-    DAY_RESET_TIMEZONE (e.g. "America/New_York" or "UTC") to change it.
+    Defaults to Asia/Seoul (KST); set DAY_RESET_TIMEZONE (e.g.
+    "America/New_York" or "UTC") to change it.
     """
     name = (os.environ.get("DAY_RESET_TIMEZONE") or DEFAULT_DAY_TIMEZONE).strip()
     try:
@@ -50,16 +49,6 @@ def journal_mode() -> str:
     return name
 
 
-class DailyCallLimitError(Exception):
-    """Raised when a phone number already used its one Santa call for today."""
-
-
-DAILY_CALL_LIMIT_MESSAGE = (
-    "Santa is extra busy getting gifts ready—only 1 phone call per day is available! "
-    "Please try again tomorrow, or choose a letter reply instead."
-)
-
-
 class PhoneValidationError(ValueError):
     """Raised when a phone number cannot be normalised."""
 
@@ -81,14 +70,6 @@ def from_iso(value: str) -> datetime:
     return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
 
 
-def kst_day_bounds_utc(now: datetime) -> tuple[str, str]:
-    """Return [start, end) of the current calendar day in the reset timezone, as UTC ISO."""
-    local = now.astimezone(day_timezone())
-    start_local = local.replace(hour=0, minute=0, second=0, microsecond=0)
-    end_local = start_local + timedelta(days=1)
-    return to_iso(start_local), to_iso(end_local)
-
-
 def kst_day_label(now: datetime) -> str:
     return now.astimezone(day_timezone()).strftime("%Y-%m-%d")
 
@@ -97,12 +78,8 @@ def kst_day_label(now: datetime) -> str:
 # Phone number helpers
 # ---------------------------------------------------------------------------
 
-def normalize_phone(raw) -> tuple[str, str]:
-    """Normalise a user-entered phone number.
-
-    Returns ``(key, e164)`` where ``key`` is the digits-only international
-    number (used as the database lookup key and for the daily call limit) and
-    ``e164`` is ``+<key>`` for Twilio.
+def normalize_phone(raw) -> str:
+    """Normalise a user-entered phone number into a digits-only key.
 
     Accepted formats:
       * Korean mobile numbers: 010-1234-5678, +82 10-1234-5678, 011-123-4567
@@ -121,20 +98,17 @@ def normalize_phone(raw) -> tuple[str, str]:
     if has_plus:
         if not (8 <= len(digits) <= 15):
             raise PhoneValidationError("Please enter a valid phone number.")
-        if digits.startswith("82") and len(digits) in (12, 13):
-            # +82 10-1234-5678 -> key 821012345678 (keep as-is, valid E.164)
-            pass
-        return digits, "+" + digits
+        return digits
 
     # Korean mobile written locally (010-1234-5678)
     if re.fullmatch(r"01[016789]\d{7,8}", digits):
-        return "82" + digits[1:], "+82" + digits[1:]
+        return "82" + digits[1:]
 
     # North American (default country code +1)
     if len(digits) == 10:
-        return "1" + digits, "+1" + digits
+        return "1" + digits
     if len(digits) == 11 and digits.startswith("1"):
-        return digits, "+" + digits
+        return digits
 
     raise PhoneValidationError(
         "Please enter a valid phone number (for example, 555-010-1234 or +1 555 010 1234)."
@@ -152,43 +126,31 @@ def mask_phone(key: str) -> str:
 # Database
 # ---------------------------------------------------------------------------
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS letters (
+CREATE_LETTERS_TABLE = """
+CREATE TABLE IF NOT EXISTS {name} (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     child_name    TEXT    NOT NULL,
     age           TEXT,
     phone         TEXT    NOT NULL,
-    phone_e164    TEXT    NOT NULL,
     letter_text   TEXT    NOT NULL,
-    delivery_type TEXT    NOT NULL CHECK (delivery_type IN ('letter', 'call')),
     status        TEXT    NOT NULL DEFAULT 'scheduled'
-                          CHECK (status IN ('scheduled', 'delivered', 'completed')),
+                          CHECK (status IN ('scheduled', 'delivered')),
     scheduled_at  TEXT    NOT NULL,
     delivered_at  TEXT,
     reply_text    TEXT,
-    call_token    TEXT    UNIQUE,
-    call_sid      TEXT,
-    call_error    TEXT,
-    demo          INTEGER NOT NULL DEFAULT 0,
     created_at    TEXT    NOT NULL,
     updated_at    TEXT    NOT NULL
 );
+"""
 
+SCHEMA = (
+    CREATE_LETTERS_TABLE.format(name="letters")
+    + """
 CREATE INDEX IF NOT EXISTS idx_letters_phone ON letters(phone);
 CREATE INDEX IF NOT EXISTS idx_letters_phone_created ON letters(phone, created_at);
 CREATE INDEX IF NOT EXISTS idx_letters_due ON letters(status, scheduled_at);
-CREATE INDEX IF NOT EXISTS idx_letters_token ON letters(call_token);
-
-CREATE TABLE IF NOT EXISTS call_messages (
-    id         INTEGER PRIMARY KEY AUTOINCREMENT,
-    letter_id  INTEGER NOT NULL REFERENCES letters(id) ON DELETE CASCADE,
-    role       TEXT    NOT NULL CHECK (role IN ('child', 'santa')),
-    content    TEXT    NOT NULL,
-    created_at TEXT    NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_messages_letter ON call_messages(letter_id, id);
 """
+)
 
 
 @contextmanager
@@ -239,9 +201,45 @@ class Database:
                 conn.execute(f"PRAGMA journal_mode = {journal_mode()}")
             except sqlite3.DatabaseError:
                 pass
+            self._migrate_legacy_schema(conn)
             conn.executescript(SCHEMA)
         finally:
             conn.close()
+
+    @staticmethod
+    def _migrate_legacy_schema(conn: sqlite3.Connection) -> None:
+        """Rebuild a pre-letters-only database (with delivery_type/demo/call
+        columns and call tables) into the simplified letters-only schema.
+
+        Existing letter rows are kept; old phone-call request rows and the
+        call transcript table are dropped because the call feature is gone.
+        """
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(letters)").fetchall()}
+        if not cols or "delivery_type" not in cols:
+            return
+        conn.execute("PRAGMA foreign_keys = OFF")
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.execute("DROP TABLE IF EXISTS letters_letters_only")
+            conn.execute(CREATE_LETTERS_TABLE.format(name="letters_letters_only"))
+            conn.execute(
+                "INSERT INTO letters_letters_only "
+                "(id, child_name, age, phone, letter_text, status, scheduled_at, "
+                " delivered_at, reply_text, created_at, updated_at) "
+                "SELECT id, child_name, age, phone, letter_text, status, scheduled_at, "
+                "       delivered_at, reply_text, created_at, updated_at "
+                "FROM letters "
+                "WHERE delivery_type = 'letter' AND status IN ('scheduled', 'delivered')"
+            )
+            conn.execute("DROP TABLE letters")
+            conn.execute("ALTER TABLE letters_letters_only RENAME TO letters")
+            conn.execute("DROP TABLE IF EXISTS call_messages")
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.execute("PRAGMA foreign_keys = ON")
 
     # -- letters ----------------------------------------------------------
 
@@ -256,13 +254,6 @@ class Database:
             row = conn.execute("SELECT * FROM letters WHERE id = ?", (letter_id,)).fetchone()
         return self._row_to_dict(row)
 
-    def get_letter_by_token(self, token: str) -> dict | None:
-        if not token:
-            return None
-        with self.reader() as conn:
-            row = conn.execute("SELECT * FROM letters WHERE call_token = ?", (token,)).fetchone()
-        return self._row_to_dict(row)
-
     def list_letters_by_phone(self, phone: str, limit: int = 50) -> list[dict]:
         with self.reader() as conn:
             rows = conn.execute(
@@ -271,73 +262,27 @@ class Database:
             ).fetchall()
         return [dict(r) for r in rows]
 
-    def count_calls_today(self, phone: str, now: datetime) -> int:
-        """Count today's real (non-demo) Santa calls for this phone number.
-
-        Demo-mode calls are unlimited and never consume the real daily call.
-        """
-        start, end = kst_day_bounds_utc(now)
-        with self.reader() as conn:
-            row = conn.execute(
-                "SELECT COUNT(*) AS n FROM letters "
-                "WHERE phone = ? AND delivery_type = 'call' AND demo = 0 "
-                "AND created_at >= ? AND created_at < ?",
-                (phone, start, end),
-            ).fetchone()
-        return int(row["n"])
-
-    def has_call_today(self, phone: str, now: datetime) -> bool:
-        """True if this phone number already used its real Santa call today."""
-        return self.count_calls_today(phone, now) > 0
-
     def create_letter(
         self,
         *,
         child_name: str,
         age: str | None,
         phone: str,
-        phone_e164: str,
         letter_text: str,
-        delivery_type: str,
         delay_seconds: int,
-        demo: bool,
-        call_token: str | None,
         now: datetime | None = None,
     ) -> dict:
-        """Insert a new letter. Enforces the daily call limit atomically."""
+        """Insert a new letter scheduled to arrive after ``delay_seconds``."""
         now = now or utcnow()
         created_at = to_iso(now)
         scheduled_at = to_iso(now + timedelta(seconds=max(0, int(delay_seconds))))
 
         with self.writer() as conn:
-            # Demo-mode calls are unlimited: they neither block each other nor
-            # consume the real one-call-per-day allowance.
-            if delivery_type == "call" and not demo:
-                start, end = kst_day_bounds_utc(now)
-                row = conn.execute(
-                    "SELECT COUNT(*) AS n FROM letters WHERE phone = ? AND delivery_type = 'call' "
-                    "AND demo = 0 AND created_at >= ? AND created_at < ?",
-                    (phone, start, end),
-                ).fetchone()
-                if int(row["n"]) > 0:
-                    raise DailyCallLimitError(DAILY_CALL_LIMIT_MESSAGE)
             cur = conn.execute(
-                "INSERT INTO letters (child_name, age, phone, phone_e164, letter_text, delivery_type, "
-                "status, scheduled_at, call_token, demo, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, 'scheduled', ?, ?, ?, ?, ?)",
-                (
-                    child_name,
-                    age,
-                    phone,
-                    phone_e164,
-                    letter_text,
-                    delivery_type,
-                    scheduled_at,
-                    call_token,
-                    1 if demo else 0,
-                    created_at,
-                    created_at,
-                ),
+                "INSERT INTO letters (child_name, age, phone, letter_text, status, "
+                "scheduled_at, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, 'scheduled', ?, ?, ?)",
+                (child_name, age, phone, letter_text, scheduled_at, created_at, created_at),
             )
             letter_id = cur.lastrowid
         return self.get_letter(letter_id)
@@ -364,74 +309,6 @@ class Database:
                 (reply_text, iso, iso, letter_id),
             )
             return cur.rowcount == 1
-
-    def claim_call_delivery(self, letter_id: int, now: datetime | None = None) -> bool:
-        """Atomically move a scheduled call request to delivered (ringing/ready)."""
-        now = now or utcnow()
-        iso = to_iso(now)
-        with self.writer() as conn:
-            cur = conn.execute(
-                "UPDATE letters SET status = 'delivered', delivered_at = ?, updated_at = ? "
-                "WHERE id = ? AND status = 'scheduled'",
-                (iso, iso, letter_id),
-            )
-            return cur.rowcount == 1
-
-    def record_call_placed(self, letter_id: int, call_sid: str | None, error: str | None) -> None:
-        iso = to_iso(utcnow())
-        with self.writer() as conn:
-            conn.execute(
-                "UPDATE letters SET call_sid = COALESCE(?, call_sid), call_error = ?, updated_at = ? "
-                "WHERE id = ?",
-                (call_sid, error, iso, letter_id),
-            )
-
-    def set_call_error(self, letter_id: int, error: str | None) -> None:
-        iso = to_iso(utcnow())
-        with self.writer() as conn:
-            conn.execute(
-                "UPDATE letters SET call_error = ?, updated_at = ? WHERE id = ?",
-                (error, iso, letter_id),
-            )
-
-    def mark_completed(self, letter_id: int) -> bool:
-        iso = to_iso(utcnow())
-        with self.writer() as conn:
-            cur = conn.execute(
-                "UPDATE letters SET status = 'completed', updated_at = ? "
-                "WHERE id = ? AND status IN ('delivered', 'completed')",
-                (iso, letter_id),
-            )
-            return cur.rowcount >= 1
-
-    # -- call messages ----------------------------------------------------
-
-    def add_message(self, letter_id: int, role: str, content: str) -> dict:
-        iso = to_iso(utcnow())
-        with self.writer() as conn:
-            cur = conn.execute(
-                "INSERT INTO call_messages (letter_id, role, content, created_at) VALUES (?, ?, ?, ?)",
-                (letter_id, role, content, iso),
-            )
-            msg_id = cur.lastrowid
-        with self.reader() as conn:
-            row = conn.execute("SELECT * FROM call_messages WHERE id = ?", (msg_id,)).fetchone()
-        return dict(row)
-
-    def get_messages(self, letter_id: int) -> list[dict]:
-        with self.reader() as conn:
-            rows = conn.execute(
-                "SELECT * FROM call_messages WHERE letter_id = ? ORDER BY id ASC", (letter_id,)
-            ).fetchall()
-        return [dict(r) for r in rows]
-
-    def count_santa_turns(self, letter_id: int) -> int:
-        with self.reader() as conn:
-            row = conn.execute(
-                "SELECT COUNT(*) AS n FROM call_messages WHERE letter_id = ? AND role = 'santa'",
-                (letter_id,),
-            ).fetchone()
-        return int(row["n"])
 
 
 if __name__ == "__main__":  # tiny manual check: python db.py <db-path>

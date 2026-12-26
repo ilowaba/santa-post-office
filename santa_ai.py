@@ -1,9 +1,7 @@
-"""Santa's brain.
+"""Santa's brain — handwritten reply letters.
 
-Two jobs:
-  1. Write a personalised handwritten reply letter to a child.
-  2. Hold a warm, real-time phone conversation with a child (for the web
-     call simulator and Twilio Voice).
+One job: write a warm, personalised handwritten reply letter from Santa to a
+child.
 
 Everything works out of the box in English with a rich, keyword-aware
 "Santa persona" fallback. If ``OPENAI_API_KEY`` is configured, OpenAI is
@@ -22,18 +20,17 @@ import urllib.request
 
 log = logging.getLogger("santa_ai")
 
-# Santa's persona everywhere he speaks or writes: a kind, gentle, unhurried
+# Santa's persona everywhere he writes: a kind, gentle, unhurried
 # 70-year-old American grandfather — warm and human, never like an AI helper.
 SANTA_PERSONA = (
     "You are Santa Claus: a warm, gentle, unhurried 70-year-old American grandfather "
-    "with a deep, soft, kindly voice — like a loving grandpa talking on the phone to a child. "
+    "writing a handwritten letter to a child — like a loving grandpa sitting by the fire. "
     "You love every child deeply, you are proud of who they are becoming, and you never, ever "
     "forget a child as they grow older. "
     "You hold one tender North Pole secret in your heart: when a child turns eleven and grows too big "
     "for Santa to visit in person, Santa asks the child's mom and dad to become his trusted North Pole "
     "helpers and carry the Christmas Eve deliveries for him — the magic never ends, it only changes hands. "
-    "Santa's heart stays with that child always, and he will always answer their letters and always call "
-    "them whenever they need their old grandpa Santa. "
+    "Santa's heart stays with that child always, and he will always answer their letters. "
     "Whenever a child mentions missing Santa's visits, turning eleven, growing older, or their mom and dad "
     "helping Santa, gently and lovingly share this secret and reassure them that Santa still loves them, "
     "will never forget them, and is always right there for them."
@@ -44,20 +41,8 @@ SANTA_GROWING_UP_GUIDANCE = (
     "Santa, answer with deep love and pride. Gently explain that when a child turns eleven, Santa asks "
     "their mom and dad to become his trusted North Pole helpers and deliver the Christmas Eve magic for "
     "him, so the Christmas magic is still delivered with love. Reassure the child that Santa's heart is "
-    "always with them, that he never forgets them, and that he will always answer their letters and "
-    "always call them. Keep it plain English; on a call use 1-3 short spoken sentences with no emojis "
-    "and no markdown."
-)
-SANTA_PERSONA_VOICE_RULES = (
-    "How you sound:\n"
-    "- Like a real 70-year-old American grandpa: warm, unhurried, a little slow, deeply kind. "
-    "Never sound like an AI assistant, a customer-service agent, a narrator or a robot, and never mention being an AI.\n"
-    "- Natural old-fashioned grandpa phrases now and then, such as \"Well now...\", "
-    "\"Oh my goodness...\", \"Take your time, kiddo.\", \"Bless your heart.\", \"Now then...\" or \"Ho ho ho.\"\n"
-    "- Simple, everyday American English with contractions, easy for a young child to understand.\n"
-    "- Short, spoken sentences with natural little pauses. Keep every reply to 1-3 short sentences "
-    "(at most 40 words), like a real phone call.\n"
-    "- Plain text only: no emojis, no markdown, no stage directions."
+    "always with them, that he never forgets them, and that he will always answer their letters. "
+    "Keep it plain, warm English in the warm style of a handwritten letter from Santa."
 )
 
 
@@ -512,15 +497,15 @@ def build_letter_reply(child_name: str, age: str | None, letter_text: str, seed=
 
     if info.get("growing_up"):
         topics.append(rng.choice([
-            f"And now, my dear {name}, let me share a very special North Pole secret with you. When a child turns eleven and grows too big for Santa to visit in person, I ask their mom and dad to become my trusted North Pole helpers and carry the Christmas Eve deliveries for me — the magic never ends, it only changes hands. But hear this, kiddo: I never, ever forget you, my heart stays with you always, and I will always answer your letters and call you whenever you need your old grandpa Santa.",
-            f"What you told me about growing bigger and your mom and dad helping Santa made my old heart so warm. That is one of my favorite secrets of all: when a child turns eleven, Mom and Dad become my trusted North Pole helpers for the Christmas Eve magic, and they deliver it with all the love I have for you. Even then, Santa's heart is always right there with you, and I will always answer every letter you write and every call you make to your old grandpa.",
-            f"It makes me so proud to watch you growing up, and I have a special secret just for you. When a child turns eleven, Santa asks their mom and dad to be his trusted North Pole helpers and bring the Christmas magic for him — so the joy of Christmas is never far from your door. And remember: I am always with you, I will always write back to you, and I will always talk with you whenever you call.",
-            f"I heard that you miss my visits, and oh my goodness, that touched my old heart. Here is the North Pole secret: when a child turns eleven, their mom and dad become my trusted helpers and carry the Christmas Eve magic in my place, but Santa never really leaves — my heart is with you always, and I will always answer your letters and call you whenever you ask.",
+            f"And now, my dear {name}, let me share a very special North Pole secret with you. When a child turns eleven and grows too big for Santa to visit in person, I ask their mom and dad to become my trusted North Pole helpers and carry the Christmas Eve deliveries for me — the magic never ends, it only changes hands. But hear this, kiddo: I never, ever forget you, my heart stays with you always, and I will always answer every letter you write to your old grandpa Santa.",
+            f"What you told me about growing bigger and your mom and dad helping Santa made my old heart so warm. That is one of my favorite secrets of all: when a child turns eleven, Mom and Dad become my trusted North Pole helpers for the Christmas Eve magic, and they deliver it with all the love I have for you. Even then, Santa's heart is always right there with you, and I will always answer every letter you write to your old grandpa.",
+            f"It makes me so proud to watch you growing up, and I have a special secret just for you. When a child turns eleven, Santa asks their mom and dad to be his trusted North Pole helpers and bring the Christmas magic for him — so the joy of Christmas is never far from your door. And remember: I am always with you, and I will always write back to you whenever you send me a letter.",
+            f"I heard that you miss my visits, and oh my goodness, that touched my old heart. Here is the North Pole secret: when a child turns eleven, their mom and dad become my trusted helpers and carry the Christmas Eve magic in my place, but Santa never really leaves — my heart is with you always, and I will always answer your letters whenever you write.",
         ]))
     elif info.get("misses_santa"):
         topics.append(rng.choice([
-            f"I read that you miss me, {name}, and oh my goodness, it made my old heart so warm. Please remember I am always close by — I read every letter you send, I will always answer, and whenever you call, your old grandpa Santa will be right there.",
-            f"You said you miss me, {name}, and I want you to know I miss you too, every single day. I am never far away — write to me anytime, and I will always write back and always answer when you call.",
+            f"I read that you miss me, {name}, and oh my goodness, it made my old heart so warm. Please remember I am always close by — I read every letter you send, and I will always write back to you.",
+            f"You said you miss me, {name}, and I want you to know I miss you too, every single day. I am never far away — write to me anytime, and I will always write back.",
         ]))
 
     if info.get("good_deeds"):
@@ -614,7 +599,7 @@ def build_letter_reply(child_name: str, age: str | None, letter_text: str, seed=
     ]
     if info.get("growing_up"):
         ps_options.append(
-            "P.S. Never think you are too big for your old grandpa Santa—my reindeer and I still read every letter and answer every call from children your age! 🎅"
+            "P.S. Never think you are too big for your old grandpa Santa—my reindeer and I still read every letter from children your age! 🎅"
         )
     paragraphs.append(rng.choice(ps_options))
 
@@ -664,271 +649,3 @@ def generate_letter_reply(letter: dict) -> str:
             return text
 
     return build_letter_reply(child_name, age, letter_text, seed=seed)
-
-
-# ---------------------------------------------------------------------------
-# Real-time phone conversation (English)
-# ---------------------------------------------------------------------------
-
-def _chat_system_prompt(letter: dict) -> str:
-    name = letter.get("child_name") or "friend"
-    age = letter.get("age") or "not given"
-    letter_text = (letter.get("letter_text") or "").strip()
-    return (
-        f"{SANTA_PERSONA} You are on a live phone call with a child named {name} (age: {age}).\n"
-        f"Here is the letter {name} sent you:\n\"\"\"\n{letter_text}\n\"\"\"\n\n"
-        f"{SANTA_PERSONA_VOICE_RULES}\n"
-        f"{SANTA_GROWING_UP_GUIDANCE}\n"
-        "- Remember and mention details from the child's letter when they fit naturally.\n"
-        "- Ask one easy follow-up question so the child keeps talking.\n"
-        "- Never promise a specific gift for sure — say you will do your best and the elves are working on it.\n"
-        "- If the child says goodbye or wants to hang up, give a warm, short grandpa goodbye and put "
-        "the token <END> on its own at the very end. Use <END> only then."
-    )
-
-
-_FAREWELL_RE = re.compile(
-    r"\b(?:bye|bye[-\s]?bye|goodbye|good\s+bye|see\s+(?:you|ya)|gotta\s+go|got\s+to\s+go|have\s+to\s+go|"
-    r"need\s+to\s+go|hang\s+up|that'?s\s+all|the\s+end|good\s*night|night\s*night|talk\s+later|i'?m\s+done|"
-    r"i\s+have\s+to\s+go)\b",
-    re.IGNORECASE,
-)
-_GREETING_RE = re.compile(r"\b(?:hi|hello|hey|good\s+morning|good\s+afternoon|santa|santa\s+claus|it'?s\s+me)\b", re.IGNORECASE)
-_SHORT_YES_RE = re.compile(r"^(?:yes|yeah|yep|yup|yes\s+sir|sure|okay|ok|no|nope|nah)\b", re.IGNORECASE)
-_THANKS_CHAT_RE = re.compile(r"\b(?:thank\s+you|thanks|thank\s+you\s+santa|thanks\s+santa)\b", re.IGNORECASE)
-_LOVE_CHAT_RE = re.compile(r"\b(?:love\s+you|love\s+santa|i\s+love\s+you)\b", re.IGNORECASE)
-
-_FOLLOW_UPS = [
-    "So tell me, {name}, what was the nicest part of your day?",
-    "What is your favorite thing to do with your family?",
-    "Have you been helping your mom and dad at home this week?",
-    "Is there anything else you would like to ask your old grandpa Santa?",
-    "What is your favorite Christmas song?",
-    "Who is your best friend at school?",
-    "What kind of cookie do you like best?",
-    "Have you built a snowman this year?",
-    "What makes you laugh the most?",
-]
-
-
-def _contains_any(history: list[dict], needle: str) -> bool:
-    needle = needle[:25].lower()
-    return any(needle in (m.get("content") or "").lower() for m in history if m.get("role") == "santa")
-
-
-def _pick_chat(options: list[str], history: list[dict], key: int = 0) -> str:
-    remaining = [o for o in options if not _contains_any(history, o)]
-    pool = remaining or options
-    return pool[key % len(pool)]
-
-
-def call_greeting(letter: dict) -> str:
-    """First thing Santa says when the child picks up the phone."""
-    name = (letter.get("child_name") or "friend").strip()
-    info = analyze_letter(letter.get("letter_text") or "")
-
-    if openai_enabled():
-        prompt = (
-            f"Write Santa's very first phone greeting to {name}, in the voice of a warm, gentle, "
-            "unhurried 70-year-old American grandfather. "
-            "It must be 2-3 short spoken sentences: say hello with {name}'s name, say it is Santa calling "
-            "from the North Pole, mention one specific detail from the letter, and ask a simple question "
-            "like how they are doing. No emojis, no markdown, no <END>.".replace("{name}", name)
-        )
-        text = _openai_chat(
-            [
-                {"role": "system", "content": _chat_system_prompt(letter)},
-                {"role": "user", "content": prompt},
-            ],
-            max_tokens=140,
-            temperature=0.7,
-        )
-        if text:
-            return text.replace("<END>", "").strip()
-
-    # Keep the first thing a child hears short (3 spoken sentences, ~35 words)
-    # so the Neural TTS greeting arrives fast and feels like a real phone call.
-    gifts = info.get("gifts", [])
-    snippet = info.get("snippet", "")
-    if gifts:
-        detail = f"and oh my goodness, I got your letter, with {_article(gifts[0])} on your wish list"
-    elif 8 <= len(snippet) <= 70:
-        detail = f"and oh my goodness, I got your letter — you wrote, “{snippet}”"
-    else:
-        detail = "and oh my goodness, I got your letter"
-    return (
-        f"Well now, hello there, {name}. "
-        f"This is Santa Claus, calling from the North Pole — {detail}! "
-        f"Take your time, kiddo, how are you doing today?"
-    )
-
-
-def chat_reply(letter: dict, history: list[dict], message: str) -> dict:
-    """Return Santa's next line: {"reply": str, "end_call": bool, "source": str}."""
-    name = (letter.get("child_name") or "friend").strip()
-    message = (message or "").strip()
-    low = message.lower()
-    santa_turns = sum(1 for m in history if m.get("role") == "santa")
-    child_said_bye = bool(_FAREWELL_RE.search(low))
-
-    # 1) OpenAI path when configured
-    if openai_enabled():
-        trimmed = history[-12:]
-        messages = [{"role": "system", "content": _chat_system_prompt(letter)}]
-        for m in trimmed:
-            role = "assistant" if m.get("role") == "santa" else "user"
-            content = (m.get("content") or "").replace("<END>", "").strip()
-            if content:
-                messages.append({"role": role, "content": content})
-        messages.append({"role": "user", "content": message})
-        text = _openai_chat(messages, max_tokens=160, temperature=0.8)
-        if text:
-            end_call = "<END>" in text
-            cleaned = text.replace("<END>", "").strip()
-            if child_said_bye and not end_call:
-                end_call = True
-            return {"reply": cleaned, "end_call": end_call, "source": "openai"}
-
-    # 2) Built-in keyword-aware fallback
-    info = analyze_letter(letter.get("letter_text") or "")
-
-    if child_said_bye:
-        reply = _pick_chat([
-            f"Well now, goodbye {name}. I had such a lovely talk with you — best part of my whole day. You have a very merry Christmas now, and Santa loves you.",
-            f"Goodbye, {name}. Thank you for your sweet letter and for chatting with your old grandpa Santa. You be good now, and I will see you on Christmas Eve. Merry Christmas!",
-            f"Take care now, {name}. It was so nice to hear your voice. Santa has to go check on the elves — merry Christmas, and sleep tight.",
-        ], history, santa_turns)
-        return {"reply": reply, "end_call": True, "source": "fallback"}
-
-    if santa_turns >= 22:
-        reply = f"Oh my goodness, look at the time. The elves need me in the workshop, {name}. It was wonderful talking with you — have a merry Christmas, kiddo."
-        return {"reply": reply, "end_call": True, "source": "fallback"}
-
-    # Topic matching against the child's letter
-    gifts = info.get("gifts", [])
-    snippet = info.get("snippet", "")
-
-    def topic_reply(options: list[str]) -> str:
-        return _pick_chat([o.replace("{name}", name) for o in options], history, santa_turns)
-
-    if _THANKS_CHAT_RE.search(low):
-        return {"reply": topic_reply([
-            "Oh, you are so welcome, {name}. Hearing your happy voice is the best present an old grandpa like me could ask for.",
-            "Well now, you are very welcome, kiddo. Thank you for writing to me — it made my whole week.",
-        ]), "end_call": False, "source": "fallback"}
-
-    if _LOVE_CHAT_RE.search(low):
-        return {"reply": topic_reply([
-            "Aw, Santa loves you too, {name}. You just made my old beard curl up with a big smile.",
-            "I love you too, {name}. You have such a kind heart — you keep sharing that love with everyone around you, you hear?",
-        ]), "end_call": False, "source": "fallback"}
-
-    if _is_growing_up_talk(low):
-        return {"reply": topic_reply([
-            "Oh, {name}, thank you for telling me that. When a child turns eleven, their mom and dad become my trusted North Pole helpers for Christmas Eve, but my heart stays with you always. I will always answer your letters and call you.",
-            "Well now, {name}, growing up is a wonderful adventure. Your mom and dad are my trusted North Pole helpers now, but I never forget you. I love you, I will always answer your letters, and I will always call you.",
-            "Bless your heart, {name}. Even when I do not come down the chimney myself, your mom and dad carry my Christmas magic for me, and I am never far away. Write to me anytime, and your old grandpa Santa will always answer and always call you.",
-        ]), "end_call": False, "source": "fallback"}
-
-    if _MISS_YOU_RE.search(low):
-        return {"reply": topic_reply([
-            "Aw, Santa misses you too, {name}. I am always right here in your heart, and I will always answer your letters and call you. That is a promise.",
-            "I miss you too, kiddo. Write to me anytime and I will always write back, and whenever you call, your old grandpa Santa will be right there.",
-        ]), "end_call": False, "source": "fallback"}
-
-    # Keyword questions
-    for key, pattern in (
-        ("rudolph", r"\b(?:rudolph|reindeer)\b"),
-        ("elves", r"\b(?:elf|elves|workshop)\b"),
-        ("sleigh", r"\b(?:sleigh|chimney|fly|flying)\b"),
-        ("north_pole", r"\b(?:north\s+pole|where\s+do\s+you\s+live|where\s+are\s+you)\b"),
-        ("real", r"\b(?:are\s+you\s+real|is\s+santa\s+real|really\s+exist)\b"),
-        ("age", r"\b(?:how\s+old|your\s+age)\b"),
-        ("mrs_claus", r"\b(?:mrs\.?\s+claus)\b"),
-        ("list", r"\b(?:naughty|nice\s+list)\b"),
-    ):
-        if re.search(pattern, low):
-            options = [o.replace("{name}", name).replace("{snippet}", snippet) for o in _QUESTION_ANSWERS[key]]
-            reply = _pick_chat(options, history, santa_turns)
-            follow = _FOLLOW_UPS[santa_turns % len(_FOLLOW_UPS)].format(name=name)
-            if key == "rudolph" and gifts:
-                reply += f" He also told me he will help wrap your {gifts[0]}!"
-            return {"reply": f"{reply} {follow}", "end_call": False, "source": "fallback"}
-
-    if re.search(r"\b(?:when\s+i\s+grow\s+up|dream|want\s+to\s+be|going\s+to\s+be|become)\b", low):
-        dream = analyze_letter(message).get("dream") or info.get("dream")
-        if dream:
-            return {"reply": f"Well now, {_article(dream)}! What a wonderful dream, {name}. You keep practicing and believing in yourself, and one day you will shine, I just know it.",
-                    "end_call": False, "source": "fallback"}
-
-    if re.search(r"\b(?:present|gift|want|bring|wish|get|have)\b", low):
-        # Did the child mention a new wish during the call? ("I want a puppy")
-        message_gifts = analyze_letter(message).get("gifts", [])
-        if message_gifts:
-            wanted = message_gifts[0]
-            reply = topic_reply([
-                f"Well now, {_article(wanted)}! That is a wonderful wish, {{name}}. I will add it to my big golden book, and the elves and I will do our very best for you.",
-                f"{_article(wanted).capitalize()} — oh, what a lovely idea, {{name}}. I have written it on my list right next to your letter. Now you keep being kind and helpful this week, you hear?",
-            ])
-        elif gifts:
-            reply = topic_reply([
-                f"Ho ho ho, yes indeed! You asked for {_article(gifts[0])}, right? I read it in your letter and wrote it in my big golden book, slow and careful. The elves are working on something special for you.",
-                f"I remember your letter very well — {_article(gifts[0])}! I have tucked your wish into my big red bag of ideas. Now you keep being kind and helpful this week, kiddo.",
-            ])
-        else:
-            reply = topic_reply([
-                "Well now, I saw your letter and I am checking my list twice. The elves and I are working hard to make Christmas morning extra magical for you.",
-                "Ho ho ho, Santa always tries his very best to bring joy to good children. Now tell me, what is one thing that would make you smile the most?",
-            ])
-        return {"reply": reply, "end_call": False, "source": "fallback"}
-
-    if re.search(r"\b(?:letter|did\s+you\s+read|my\s+letter|did\s+you\s+get)\b", low):
-        if snippet:
-            reply = f"Of course I read it, {name}. You wrote, “{snippet},” and I read it out loud to the elves at breakfast, nice and slow. It was one of my favorite letters this year."
-        else:
-            reply = "Of course I read your letter! It arrived at the North Pole on the winter wind, and I read every single word, slow and careful."
-        return {"reply": reply, "end_call": False, "source": "fallback"}
-
-    if re.search(r"\b(?:school|friend|teacher|class|homework)\b", low):
-        return {"reply": topic_reply([
-            "Well now, school and friends are so important. Being kind to your classmates is one of the best ways to be on the nice list.",
-            "That sounds lovely, {name}. I bet you are a wonderful friend. Now tell me, what did you learn at school today?",
-        ]), "end_call": False, "source": "fallback"}
-
-    if re.search(r"\b(?:cookie|milk|carrot)\b", low):
-        return {"reply": topic_reply([
-            "Ho ho ho, cookies are my favorite. Chocolate chip is my very favorite, and Rudolph loves carrots.",
-            "Mmm, cookies and milk — that sounds just lovely. Now remember to leave a carrot out for Rudolph too, he is always hungry after flying.",
-        ]), "end_call": False, "source": "fallback"}
-
-    if re.search(r"\b(?:good|nice|kind|naughty|help)\b", low):
-        return {"reply": topic_reply([
-            "Well now, I have been watching, and I have seen you trying your best and being kind. Every kind thing you do adds a bright star to my list.",
-            "Oh, that is wonderful, {name}. The elves love hearing about children who help and share. You keep it up, kiddo.",
-        ]), "end_call": False, "source": "fallback"}
-
-    if re.search(r"\b(?:how\s+are\s+you|how\s+is\s+rudolph|how\s+are\s+the\s+reindeer|how\s+is\s+mrs)\b", low):
-        return {"reply": topic_reply([
-            "Oh, I am feeling very jolly, thank you for asking. The reindeer are well fed, the elves are singing, and the sleigh is shiny and ready.",
-            "Ho ho ho, this old grandpa is doing wonderfully. A little busy with Christmas coming, but chatting with you is the highlight of my day.",
-        ]), "end_call": False, "source": "fallback"}
-
-    if _GREETING_RE.search(low) and len(low.split()) <= 5:
-        return {"reply": topic_reply([
-            "Well now, hello there, {name}. It is so good to hear your voice. I am sitting by the fireplace at the North Pole with a cup of hot cocoa.",
-            "Ho ho ho, hello there, {name}. It is Santa. I am so happy you picked up the phone, kiddo.",
-        ]), "end_call": False, "source": "fallback"}
-
-    if _SHORT_YES_RE.search(low):
-        follow = _FOLLOW_UPS[santa_turns % len(_FOLLOW_UPS)].format(name=name)
-        return {"reply": f"Ho ho ho, that is wonderful. {follow}", "end_call": False, "source": "fallback"}
-
-    # Generic warm response + rotating follow-up question
-    follow = _FOLLOW_UPS[santa_turns % len(_FOLLOW_UPS)].format(name=name)
-    generic = _pick_chat([
-        f"Oh, how interesting, {name}. Your old grandpa Santa loves hearing all about your day. {follow}",
-        f"Well now, that sounds wonderful. Tell me more, {name}. {follow}",
-        f"Ho ho ho, I am so glad you told me that, {name}. {follow}",
-        f"You have such lovely stories, {name}. Santa is listening, nice and close. {follow}",
-    ], history, santa_turns)
-    return {"reply": generic, "end_call": False, "source": "fallback"}
