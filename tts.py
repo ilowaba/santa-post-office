@@ -25,6 +25,7 @@ import json
 import logging
 import os
 import re
+import socket
 import threading
 import time
 import urllib.error
@@ -35,6 +36,11 @@ try:  # pragma: no cover - trivial import guard
     import edge_tts  # type: ignore
 except Exception:  # pragma: no cover - edge-tts missing is tolerated
     edge_tts = None  # type: ignore
+
+try:  # pragma: no cover - part of edge-tts's dependency tree
+    import aiohttp  # type: ignore
+except Exception:  # pragma: no cover
+    aiohttp = None  # type: ignore
 
 log = logging.getLogger("santa_tts")
 
@@ -60,8 +66,8 @@ SANTA_TTS_INSTRUCTIONS = (
 
 MIME_TYPE = "audio/mpeg"
 MAX_TEXT_CHARS = 1500
-EDGE_TIMEOUT_SECONDS = 9.0        # per attempt (after the first audio arrives)
-EDGE_FIRST_AUDIO_TIMEOUT = 5.0    # a stalled connection fails fast and retries
+EDGE_TIMEOUT_SECONDS = 10.0       # per attempt (after the first audio arrives)
+EDGE_FIRST_AUDIO_TIMEOUT = 6.0    # a stalled connection fails fast and retries
 EDGE_ATTEMPTS = 2
 OPENAI_TIMEOUT_SECONDS = 24.0
 CACHE_LIMIT = 64
@@ -245,6 +251,7 @@ def _cache_put(key: str, entry: dict) -> None:
 _loop: asyncio.AbstractEventLoop | None = None
 _loop_thread: threading.Thread | None = None
 _loop_lock = threading.Lock()
+_edge_connector = None  # shared IPv4 TCPConnector on the loop thread (DNS cache + reuse)
 
 
 def _get_loop() -> asyncio.AbstractEventLoop:
@@ -259,6 +266,20 @@ def _get_loop() -> asyncio.AbstractEventLoop:
         return _loop
 
 
+def _shared_connector():
+    """One IPv4-only connector (with DNS cache) shared by all edge requests.
+
+    Forcing IPv4 avoids long stalls when IPv6 looks reachable but is not, and
+    reusing the connector keeps DNS and TCP setup warm between calls.
+    """
+    global _edge_connector
+    if aiohttp is None:
+        return None
+    if _edge_connector is None or _edge_connector.closed:
+        _edge_connector = aiohttp.TCPConnector(family=socket.AF_INET)
+    return _edge_connector
+
+
 async def _edge_stream(
     text: str, voice: str, rate: str, pitch: str,
     first_audio_timeout: float = EDGE_FIRST_AUDIO_TIMEOUT,
@@ -271,7 +292,9 @@ async def _edge_stream(
     """
     if edge_tts is None:
         raise RuntimeError("edge-tts is not installed")
-    communicate = edge_tts.Communicate(text, voice, rate=rate, pitch=pitch)
+    communicate = edge_tts.Communicate(
+        text, voice, rate=rate, pitch=pitch, connector=_shared_connector()
+    )
     agen = communicate.stream()
     chunks: list[bytes] = []
     try:
