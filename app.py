@@ -93,6 +93,7 @@ def default_database_path() -> str:
 
 def build_default_config() -> dict:
     return {
+        "DATABASE_URL": (os.environ.get("DATABASE_URL") or "").strip(),
         "DATABASE_PATH": default_database_path(),
         "LETTER_DELAY_MIN_MINUTES": _env_float("LETTER_DELAY_MIN_MINUTES", 5),
         "LETTER_DELAY_MAX_MINUTES": _env_float("LETTER_DELAY_MAX_MINUTES", 55),
@@ -220,7 +221,7 @@ def create_app(config: dict | None = None) -> Flask:
         flask_app.config.update(config)
     flask_app.json.ensure_ascii = False
 
-    db = Database(flask_app.config["DATABASE_PATH"])
+    db = Database(flask_app.config["DATABASE_PATH"], url=flask_app.config.get("DATABASE_URL"))
     db.init()
     flask_app.extensions["db"] = db
     flask_app.extensions["limiters"] = {
@@ -259,6 +260,7 @@ def register_routes(flask_app: Flask) -> None:
         return jsonify({
             "ok": True,
             "app": "Santa's Post Office",
+            "database": get_db().backend,
             "openai_enabled": santa_ai.openai_enabled(),
             "max_letter_length": cfg["MAX_LETTER_LENGTH"],
             "min_letter_length": cfg["MIN_LETTER_LENGTH"],

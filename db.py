@@ -1,11 +1,20 @@
-"""SQLite storage layer for Santa's Post Office (letters only).
+"""Storage layer for Santa's Post Office (letters only).
+
+Backends
+--------
+* **PostgreSQL** — used automatically when ``DATABASE_URL`` starts with
+  ``postgres://`` or ``postgresql://`` (for example Render Postgres).
+  Letters and Santa's replies then survive restarts, free-tier spin-downs and
+  redeploys, and are shared by every device/browser.
+* **SQLite** — the local / test fallback at ``Database(path)`` /
+  ``DATABASE_PATH`` when ``DATABASE_URL`` is not set.
 
 Tables
 ------
 letters   one row per child's letter to Santa
 
 All timestamps are stored as UTC ISO-8601 strings ("YYYY-MM-DDTHH:MM:SSZ")
-so they compare correctly both in SQL and Python.
+so they compare correctly both in SQL and Python on either backend.
 """
 from __future__ import annotations
 
@@ -15,6 +24,13 @@ import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
+
+try:  # psycopg is only needed when DATABASE_URL points at PostgreSQL.
+    import psycopg
+    from psycopg.rows import dict_row as _pg_dict_row
+except ImportError:  # pragma: no cover - SQLite-only installs keep working
+    psycopg = None
+    _pg_dict_row = None
 
 DEFAULT_DAY_TIMEZONE = "Asia/Seoul"
 
@@ -82,9 +98,14 @@ def normalize_phone(raw) -> str:
     """Normalise a user-entered phone number into a digits-only key.
 
     Accepted formats:
-      * Korean mobile numbers: 010-1234-5678, +82 10-1234-5678, 011-123-4567
+      * Korean mobile numbers: 010-1234-5678, +82 10-1234-5678, 82 10-1234-5678,
+        011-123-4567 — all become 821012345678 / 82111234567
       * US / North American: (555) 010-1234, 555-010-1234, 1-555-010-1234
       * Any international number written with a leading ``+`` (8-15 digits)
+
+    The same person always gets the same key regardless of dashes, spaces or
+    whether the ``+82`` country code is written, so a mailbox opened from any
+    device finds the same letters.
     """
     if raw is None:
         raise PhoneValidationError("Please enter a phone number.")
@@ -103,6 +124,11 @@ def normalize_phone(raw) -> str:
     # Korean mobile written locally (010-1234-5678)
     if re.fullmatch(r"01[016789]\d{7,8}", digits):
         return "82" + digits[1:]
+
+    # Korean mobile with the 82 country code but no leading "+"
+    # (82 10-1234-5678 / 821012345678)
+    if re.fullmatch(r"821[016789]\d{7,8}", digits):
+        return digits
 
     # North American (default country code +1)
     if len(digits) == 10:
@@ -123,7 +149,30 @@ def mask_phone(key: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Database
+# Database URL helpers
+# ---------------------------------------------------------------------------
+
+def is_postgres_url(url) -> bool:
+    """True when ``url`` is a PostgreSQL connection URL."""
+    if not url:
+        return False
+    return str(url).strip().lower().startswith(("postgres://", "postgresql://"))
+
+
+def normalize_database_url(url: str) -> str:
+    """Return a libpq-compatible URL: ``postgres://`` → ``postgresql://``.
+
+    Heroku/Render-style ``postgres://`` URLs are not understood by libpq, so
+    the scheme is rewritten while leaving everything else untouched.
+    """
+    url = (url or "").strip()
+    if url.lower().startswith("postgres://"):
+        return "postgresql://" + url[len("postgres://"):]
+    return url
+
+
+# ---------------------------------------------------------------------------
+# Schema
 # ---------------------------------------------------------------------------
 
 CREATE_LETTERS_TABLE = """
@@ -152,6 +201,40 @@ CREATE INDEX IF NOT EXISTS idx_letters_due ON letters(status, scheduled_at);
 """
 )
 
+CREATE_LETTERS_TABLE_POSTGRES = """
+CREATE TABLE IF NOT EXISTS letters (
+    id            SERIAL PRIMARY KEY,
+    child_name    TEXT    NOT NULL,
+    age           TEXT,
+    phone         TEXT    NOT NULL,
+    letter_text   TEXT    NOT NULL,
+    status        TEXT    NOT NULL DEFAULT 'scheduled'
+                          CHECK (status IN ('scheduled', 'delivered')),
+    scheduled_at  TEXT    NOT NULL,
+    delivered_at  TEXT,
+    reply_text    TEXT,
+    created_at    TEXT    NOT NULL,
+    updated_at    TEXT    NOT NULL
+);
+"""
+
+POSTGRES_SCHEMA = (
+    CREATE_LETTERS_TABLE_POSTGRES
+    + """
+CREATE INDEX IF NOT EXISTS idx_letters_phone ON letters(phone);
+CREATE INDEX IF NOT EXISTS idx_letters_phone_created ON letters(phone, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_letters_due ON letters(status, scheduled_at);
+"""
+)
+
+# SQLSTATEs raised when two connections run "CREATE ... IF NOT EXISTS" at the
+# same instant (duplicate_table / unique_violation on the catalog).
+_PG_CONCURRENT_DDL_SQLSTATES = {"42P07", "23505"}
+
+
+def _split_sql(script: str) -> list[str]:
+    return [statement.strip() for statement in script.split(";") if statement.strip()]
+
 
 @contextmanager
 def _write_tx(conn: sqlite3.Connection):
@@ -167,10 +250,42 @@ def _write_tx(conn: sqlite3.Connection):
 
 
 class Database:
-    def __init__(self, path: str):
-        self.path = path
+    """Thin storage facade over PostgreSQL (psycopg 3) or SQLite.
 
-    def connect(self) -> sqlite3.Connection:
+    Backend selection: a PostgreSQL ``url`` (explicit, or the ``DATABASE_URL``
+    environment variable) wins whenever it starts with ``postgres://`` or
+    ``postgresql://``; otherwise SQLite is used at ``path`` (or
+    ``DATABASE_PATH``).
+    """
+
+    def __init__(self, path: str | None = None, url: str | None = None):
+        if url is None:
+            url = os.environ.get("DATABASE_URL", "")
+        url = (url or "").strip()
+
+        if is_postgres_url(url):
+            if psycopg is None:
+                raise RuntimeError(
+                    "DATABASE_URL points at PostgreSQL but psycopg is not installed. "
+                    "Run: pip install 'psycopg[binary]>=3.2,<4'"
+                )
+            self.backend = "postgresql"
+            self.url = normalize_database_url(url)
+            self.path = None
+            self._ph = "%s"
+        else:
+            self.backend = "sqlite"
+            self.url = None
+            self.path = path or (os.environ.get("DATABASE_PATH") or "").strip() or "santa.db"
+            self._ph = "?"
+
+    @property
+    def is_postgres(self) -> bool:
+        return self.backend == "postgresql"
+
+    def connect(self):
+        if self.is_postgres:
+            return psycopg.connect(self.url, row_factory=_pg_dict_row, connect_timeout=10)
         conn = sqlite3.connect(self.path, timeout=20, isolation_level=None)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
@@ -189,12 +304,23 @@ class Database:
     def writer(self):
         conn = self.connect()
         try:
-            with _write_tx(conn):
-                yield conn
+            if self.is_postgres:
+                # psycopg begins on enter, commits on success, rolls back on error.
+                with conn.transaction():
+                    yield conn
+            else:
+                with _write_tx(conn):
+                    yield conn
         finally:
             conn.close()
 
     def init(self) -> None:
+        if self.is_postgres:
+            self._init_postgres()
+        else:
+            self._init_sqlite()
+
+    def _init_sqlite(self) -> None:
         conn = self.connect()
         try:
             try:
@@ -206,9 +332,23 @@ class Database:
         finally:
             conn.close()
 
+    def _init_postgres(self) -> None:
+        conn = self.connect()
+        try:
+            for statement in _split_sql(POSTGRES_SCHEMA):
+                try:
+                    with conn.transaction():
+                        conn.execute(statement)
+                except Exception as exc:
+                    if getattr(exc, "sqlstate", None) in _PG_CONCURRENT_DDL_SQLSTATES:
+                        continue
+                    raise
+        finally:
+            conn.close()
+
     @staticmethod
     def _migrate_legacy_schema(conn: sqlite3.Connection) -> None:
-        """Rebuild a pre-letters-only database (with delivery_type/demo/call
+        """Rebuild a pre-letters-only SQLite database (with delivery_type/demo/call
         columns and call tables) into the simplified letters-only schema.
 
         Existing letter rows are kept; old phone-call request rows and the
@@ -244,21 +384,24 @@ class Database:
     # -- letters ----------------------------------------------------------
 
     @staticmethod
-    def _row_to_dict(row: sqlite3.Row | None) -> dict | None:
+    def _row_to_dict(row) -> dict | None:
         if row is None:
             return None
         return dict(row)
 
     def get_letter(self, letter_id: int) -> dict | None:
         with self.reader() as conn:
-            row = conn.execute("SELECT * FROM letters WHERE id = ?", (letter_id,)).fetchone()
+            row = conn.execute(
+                f"SELECT * FROM letters WHERE id = {self._ph}", (letter_id,)
+            ).fetchone()
         return self._row_to_dict(row)
 
     def list_letters_by_phone(self, phone: str, limit: int = 50) -> list[dict]:
         with self.reader() as conn:
             rows = conn.execute(
-                "SELECT * FROM letters WHERE phone = ? ORDER BY created_at DESC, id DESC LIMIT ?",
-                (phone, limit),
+                f"SELECT * FROM letters WHERE phone = {self._ph} "
+                f"ORDER BY created_at DESC, id DESC LIMIT {self._ph}",
+                (phone, int(limit)),
             ).fetchall()
         return [dict(r) for r in rows]
 
@@ -277,21 +420,33 @@ class Database:
         created_at = to_iso(now)
         scheduled_at = to_iso(now + timedelta(seconds=max(0, int(delay_seconds))))
 
+        columns = (
+            "INSERT INTO letters (child_name, age, phone, letter_text, status, "
+            "scheduled_at, created_at, updated_at) "
+        )
+        params = (child_name, age, phone, letter_text, scheduled_at, created_at, created_at)
+        if self.is_postgres:
+            sql = columns + "VALUES (%s, %s, %s, %s, 'scheduled', %s, %s, %s) RETURNING id"
+        else:
+            sql = columns + "VALUES (?, ?, ?, ?, 'scheduled', ?, ?, ?)"
+
         with self.writer() as conn:
-            cur = conn.execute(
-                "INSERT INTO letters (child_name, age, phone, letter_text, status, "
-                "scheduled_at, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, 'scheduled', ?, ?, ?)",
-                (child_name, age, phone, letter_text, scheduled_at, created_at, created_at),
-            )
-            letter_id = cur.lastrowid
+            cur = conn.execute(sql, params)
+            if self.is_postgres:
+                row = cur.fetchone()
+                letter_id = row["id"] if isinstance(row, dict) else row[0]
+            else:
+                letter_id = cur.lastrowid
         return self.get_letter(letter_id)
 
     def due_letters(self, now_iso: str, phone: str | None = None) -> list[dict]:
-        sql = "SELECT * FROM letters WHERE status = 'scheduled' AND scheduled_at <= ?"
+        sql = (
+            "SELECT * FROM letters WHERE status = 'scheduled' "
+            f"AND scheduled_at <= {self._ph}"
+        )
         params: list = [now_iso]
         if phone:
-            sql += " AND phone = ?"
+            sql += f" AND phone = {self._ph}"
             params.append(phone)
         sql += " ORDER BY scheduled_at ASC, id ASC"
         with self.reader() as conn:
@@ -302,19 +457,26 @@ class Database:
         """Atomically move a scheduled letter to delivered. Returns True if this call did it."""
         now = now or utcnow()
         iso = to_iso(now)
+        ph = self._ph
+        sql = (
+            "UPDATE letters SET status = 'delivered', reply_text = {p}, "
+            "delivered_at = {p}, updated_at = {p} "
+            "WHERE id = {p} AND status = 'scheduled'"
+        ).format(p=ph)
         with self.writer() as conn:
-            cur = conn.execute(
-                "UPDATE letters SET status = 'delivered', reply_text = ?, delivered_at = ?, updated_at = ? "
-                "WHERE id = ? AND status = 'scheduled'",
-                (reply_text, iso, iso, letter_id),
-            )
+            cur = conn.execute(sql, (reply_text, iso, iso, letter_id))
             return cur.rowcount == 1
 
 
-if __name__ == "__main__":  # tiny manual check: python db.py <db-path>
+if __name__ == "__main__":  # tiny manual check: python db.py <db-path-or-postgres-url>
     import sys
 
-    db_path = sys.argv[1] if len(sys.argv) > 1 else "santa.db"
-    d = Database(db_path)
-    d.init()
-    print(f"Initialised database at {db_path}")
+    target = sys.argv[1] if len(sys.argv) > 1 else "santa.db"
+    if is_postgres_url(target):
+        d = Database(url=target)
+        d.init()
+        print("Initialised PostgreSQL database (letters table ready)")
+    else:
+        d = Database(target)
+        d.init()
+        print(f"Initialised SQLite database at {target}")

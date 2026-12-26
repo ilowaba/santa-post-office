@@ -53,7 +53,7 @@ Replies arrive after a random delay inside the hour (5–55 minutes by default).
 ## ⚙️ How it works
 
 ```
-Child ──POST /api/letters──▶ Flask ──▶ SQLite (status = scheduled, scheduled_at ≤ created_at + 1h)
+Child ──POST /api/letters──▶ Flask ──▶ SQLite or PostgreSQL (status = scheduled, scheduled_at ≤ created_at + 1h)
                                           │
                  scheduler thread (or on-read) delivers when due
                                           ▼
@@ -63,8 +63,9 @@ Child ──POST /api/letters──▶ Flask ──▶ SQLite (status = schedule
                               📬 Santa's Mailbox → handwritten letter card
 ```
 
-- **Phone normalisation**: `(555) 010-1234`, `555-010-1234`, `1-555-010-1234` all map to the same key `15550101234`; Korean mobiles (`010-1234-5678`, `+82 10-1234-5678`) map to `821012345678`; any `+`-prefixed international number is accepted.
-- **Scheduler**: a daemon thread ticking every `SCHEDULER_INTERVAL` seconds (default 15). A file lock next to the SQLite file guarantees only **one** process runs the scheduler, even with multiple workers. On hosts without background threads, every mailbox read still processes due letters for that phone.
+- **Phone normalisation**: `(555) 010-1234`, `555-010-1234`, `1-555-010-1234` all map to the same key `15550101234`; Korean mobiles (`010-3746-9738`, `01037469738`, `+82 10-3746-9738`, `82 10 3746 9738`) all map to `821037469738`; any `+`-prefixed international number is accepted.
+- **Storage**: PostgreSQL when `DATABASE_URL` is set (`postgres://` or `postgresql://`), otherwise local SQLite at `DATABASE_PATH`. The same phone number typed on any device or browser reads the same persistent database.
+- **Scheduler**: a daemon thread ticking every `SCHEDULER_INTERVAL` seconds (default 15). With SQLite, a file lock next to the database file guarantees only **one** process runs the scheduler, even with multiple workers; with PostgreSQL, delivery is claimed atomically (`UPDATE … WHERE status = 'scheduled'`). On hosts without background threads, every mailbox read still processes due letters for that phone.
 - **Delivery timing**: `scheduled_at = created_at + random(min, max)`; values are clamped so nothing ever exceeds **1 hour** (default window 5–55 min).
 
 ---
@@ -77,7 +78,8 @@ Copy `.env.example` to `.env`. Every key is optional.
 |---|---|---|
 | `PORT` | `5000` | Port for `python app.py`. |
 | `FLASK_DEBUG` | `false` | Flask debug mode (keep off in production). |
-| `DATABASE_PATH` | `./santa.db` (`/tmp/santa.db` on Render) | SQLite file location. |
+| `DATABASE_URL` | *(empty)* | PostgreSQL connection URL (`postgres://` or `postgresql://`). When set, all letters and replies persist in PostgreSQL and `DATABASE_PATH` is ignored. |
+| `DATABASE_PATH` | `./santa.db` (`/tmp/santa.db` on Render) | SQLite file location (fallback when `DATABASE_URL` is empty). |
 | `LETTER_DELAY_MIN_MINUTES` / `LETTER_DELAY_MAX_MINUTES` | `5` / `55` | Random delivery window for Santa's replies (capped at 60). |
 | `SCHEDULER_INTERVAL` | `15` | Scheduler tick in seconds. |
 | `DAY_RESET_TIMEZONE` | `Asia/Seoul` | Timezone used for the mailbox's "today" label (e.g. `America/New_York`, `UTC`). |
@@ -101,7 +103,7 @@ Any network error, timeout, or missing key silently falls back to the built-in E
 
 ## ☁️ Deployment
 
-The app is a standard WSGI Flask app. SQLite needs a persistent disk, and the scheduler is designed for **one worker process with threads**.
+The app is a standard WSGI Flask app. For production, attach a PostgreSQL database and set `DATABASE_URL` so letters survive restarts and spin-downs; without it the app falls back to SQLite, which needs a persistent disk. The scheduler is designed for **one worker process with threads**.
 
 **Included files**
 - `Procfile` — `gunicorn --workers 1 --threads 8 --bind 0.0.0.0:$PORT --timeout 120 app:app`
@@ -110,16 +112,18 @@ The app is a standard WSGI Flask app. SQLite needs a persistent disk, and the sc
 **Render (easiest)**
 1. Push this folder to a GitHub repository.
 2. Render → *New* → *Blueprint* → pick the repo (or create a Web Service manually and use the start command from `Procfile`).
-3. Add environment variables in the Render dashboard (only `OPENAI_API_KEY` is optional).
-4. Note: Render's free tier has an **ephemeral filesystem** — letters reset on redeploy/restart. Attach a persistent disk (paid) and set `DATABASE_PATH` to a path on it (e.g. `/var/data/santa.db`) to keep letters.
+3. Render → *New* → *Postgres* → create a free PostgreSQL instance in the same region.
+4. On the Web Service → *Environment* → add `DATABASE_URL` with the Postgres instance's **Internal Database URL** (starts with `postgresql://`). `postgres://` URLs are also accepted and normalised automatically.
+5. Add other environment variables as needed (only `OPENAI_API_KEY` is optional). `GET /api/health` reports `"database": "postgresql"` once the link is live.
+6. Without `DATABASE_URL`, Render's free tier has an **ephemeral filesystem** — `/tmp/santa.db` resets on redeploy/restart. A paid persistent disk with `DATABASE_PATH` also works. Note that Render's free PostgreSQL instance expires after 30 days unless upgraded.
 
 **Railway / Fly.io / any VPS**
 - Build: `pip install -r requirements.txt`
 - Start: `gunicorn --workers 1 --threads 8 --bind 0.0.0.0:$PORT --timeout 120 app:app`
-- Mount a volume for `DATABASE_PATH`.
+- Mount a volume for `DATABASE_PATH`, or set `DATABASE_URL` to a PostgreSQL database.
 - Serve over HTTPS.
 
-> Why `--workers 1 --threads 8`? The scheduler thread and SQLite work great in a single process; a file lock prevents duplicate schedulers if you do run more workers. If you run on a serverless platform with no background threads, the on-read delivery logic still delivers letters on time whenever the mailbox is opened.
+> Why `--workers 1 --threads 8`? The scheduler thread and SQLite work great in a single process; a file lock prevents duplicate schedulers if you do run more workers. With PostgreSQL, delivery is claimed atomically (`UPDATE … WHERE status = 'scheduled'`), so extra workers are safe too. If you run on a serverless platform with no background threads, the on-read delivery logic still delivers letters on time whenever the mailbox is opened.
 
 ---
 
@@ -130,15 +134,15 @@ All JSON endpoints expect/return `application/json`. User text is plain text.
 | Method & path | Description |
 |---|---|
 | `GET /` | The web app. |
-| `GET /api/health` | Feature flags and limits: `openai_enabled`, `max_letter_length`, `min_letter_length`, `letter_delay_min_minutes`, `letter_delay_max_minutes`, `server_time`. |
+| `GET /api/health` | Feature flags and limits: `database` (`sqlite` or `postgresql`), `openai_enabled`, `max_letter_length`, `min_letter_length`, `letter_delay_min_minutes`, `letter_delay_max_minutes`, `server_time`. |
 | `POST /api/letters` | Create a letter. Body: `child_name`, `age` (optional), `phone`, `letter_text` (5–1000 chars). → `201 {letter, message}`. Errors: `400 VALIDATION/INVALID_PHONE`, `429 RATE_LIMITED`. |
 | `GET /api/mailbox?phone=…` | Letters for the phone number, newest first, with `phone_masked`, `server_time`, `today_kst`. Delivers any due letters for that phone. Errors: `400 INVALID_PHONE`, `429 RATE_LIMITED`. |
 
 **Letter object** (returned everywhere): `id`, `child_name`, `age`, `phone_masked`, `status` (`scheduled` → `delivered`), `created_at`, `scheduled_at`, `delivered_at`, `letter_text`, `reply_text` (only once delivered).
 
-**SQLite table**
+**Database schema (SQLite and PostgreSQL)**
 
-- `letters` — one row per letter (`id, child_name, age, phone, letter_text, status, scheduled_at, delivered_at, reply_text, created_at, updated_at`). A legacy database from the earlier letters-and-calls version is rebuilt automatically on startup: existing letter rows are kept, old call requests and the call transcript table are dropped.
+- `letters` — one row per letter (`id, child_name, age, phone, letter_text, status, scheduled_at, delivered_at, reply_text, created_at, updated_at`). PostgreSQL uses `SERIAL PRIMARY KEY`; SQLite uses `INTEGER PRIMARY KEY AUTOINCREMENT`. The same columns and indexes exist on both backends, and the same phone lookup/delivery logic runs on either. A legacy SQLite database from the earlier letters-and-calls version is rebuilt automatically on startup: existing letter rows are kept, old call requests and the call transcript table are dropped.
 
 ---
 
@@ -150,7 +154,7 @@ python3 -m unittest -v test_app.py
 python3 -m unittest discover -v
 ```
 
-The suite (50 tests, no network needed) uses Flask's test client and a temporary SQLite database, covering:
+The suite (no network needed) uses Flask's test client and temporary SQLite databases, plus an in-memory fake PostgreSQL connection for the PostgreSQL code path, covering:
 
 - page/health endpoints, security headers, JSON 404/405 handlers
 - removed call and instant-delivery routes return 404
@@ -163,6 +167,8 @@ The suite (50 tests, no network needed) uses Flask's test client and a temporary
 - mailbox lookup, ordering, on-read delivery for the requested phone only, scheduler idempotency
 - rate limits
 - database config: DELETE journal mode, WAL→DELETE switch, Render `/tmp` default, explicit path
+- PostgreSQL support: `postgres://`→`postgresql://` normalisation, backend selection via `DATABASE_URL`, PostgreSQL DDL (`SERIAL`, indexes), `%s` placeholders and `RETURNING id`, and a full letter→mailbox flow over a fake PostgreSQL connection
+- cross-format Korean phone lookup (`010-3746-9738` = `01037469738` = `+82 10 3746 9738` → `821037469738`)
 - legacy database migration to the letters-only schema
 - built-in Santa persona: letter analysis, personalised letter, OpenAI-unreachable fallback
 - 70-year-old American grandpa persona in the letter prompt, no call/phone wording
@@ -175,7 +181,7 @@ The suite (50 tests, no network needed) uses Flask's test client and a temporary
 ```
 santa-letter-app/
 ├── app.py              # Flask app factory, routes, rate limiting
-├── db.py               # SQLite layer, phone normalisation, legacy migration
+├── db.py               # SQLite/PostgreSQL storage layer, phone normalisation, legacy migration
 ├── santa_ai.py         # Santa's handwritten reply letters (OpenAI + English grandpa fallback)
 ├── scheduler.py        # Delivery engine + background scheduler thread (file-locked)
 ├── templates/index.html
@@ -208,7 +214,7 @@ Fonts (Google Fonts, English handwriting): **Caveat** for letter body, **Dancing
 
 | Symptom | Fix |
 |---|---|
-| Letters disappear after a redeploy | Your host's filesystem is ephemeral (e.g. Render free tier). Attach a persistent disk and point `DATABASE_PATH` there. |
+| Letters disappear after a redeploy | Your host's filesystem is ephemeral (e.g. Render free tier). Attach a Render PostgreSQL database and set `DATABASE_URL` (starts with `postgresql://`), or attach a persistent disk and point `DATABASE_PATH` there. Check `/api/health` → `database` shows `postgresql` when the database link is active. |
 | The countdown never finishes | The mailbox refreshes itself every 10 seconds while a letter is pending; press **Refresh** to check immediately. On a sleeping host the first request may take 50 seconds to wake the server. |
 | Scheduler logs show nothing in production | On serverless hosts there is no background thread; delivery happens when the mailbox is opened. For timed delivery, use a host that keeps a process running (Render/Railway/Fly/VPS). |
 | OpenAI reply never appears | The app silently falls back to the built-in Santa persona when `OPENAI_API_KEY` is missing or the API is unreachable. Check `/api/health` → `openai_enabled`. |

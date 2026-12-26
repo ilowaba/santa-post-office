@@ -22,18 +22,21 @@ os.environ["RATE_LIMIT_ENABLED"] = "0"
 os.environ["DATABASE_PATH"] = os.path.join(
     tempfile.mkdtemp(prefix="santa-import-"), "import.db"
 )
-for _key in ("OPENAI_API_KEY", "OPENAI_MODEL", "OPENAI_BASE_URL"):
+for _key in ("OPENAI_API_KEY", "OPENAI_MODEL", "OPENAI_BASE_URL", "DATABASE_URL"):
     os.environ.pop(_key, None)
 
 import app as app_module  # noqa: E402
+import db as db_module  # noqa: E402
 import santa_ai  # noqa: E402
 from app import BASE_DIR, create_app, default_database_path, letter_view  # noqa: E402
 from db import (  # noqa: E402
     Database,
     PhoneValidationError,
     from_iso,
+    is_postgres_url,
     journal_mode,
     mask_phone,
+    normalize_database_url,
     normalize_phone,
     to_iso,
     utcnow,
@@ -259,6 +262,7 @@ class SantaAppTestCase(unittest.TestCase):
         data = res.get_json()
         self.assertTrue(data["ok"])
         self.assertEqual(data["app"], "Santa's Post Office")
+        self.assertEqual(data["database"], "sqlite")
         self.assertFalse(data["openai_enabled"])
         self.assertEqual(data["max_letter_length"], 1000)
         self.assertEqual(data["min_letter_length"], 5)
@@ -873,6 +877,418 @@ class SantaAiFallbackTests(unittest.TestCase):
             self.assertNotIn("{snippet}", reply)
             self.assertNotIn("{gift_text}", reply)
             self.assertNotIn("None", reply)
+
+
+# ---------------------------------------------------------------------------
+# Phone formats & PostgreSQL support
+# ---------------------------------------------------------------------------
+
+class KoreanPhoneFormatTests(unittest.TestCase):
+    """The same Korean mobile number written in any common format is one key."""
+
+    VARIANTS = (
+        "010-3746-9738",
+        "01037469738",
+        "010 3746 9738",
+        "+82 10-3746-9738",
+        "+82 10 3746 9738",
+        "+821037469738",
+        "82 10-3746-9738",
+        "821037469738",
+    )
+
+    def test_korean_mobile_formats_normalise_to_the_same_key(self):
+        self.assertEqual({normalize_phone(v) for v in self.VARIANTS}, {"821037469738"})
+        self.assertEqual(mask_phone("821037469738"), "••• ••• 9738")
+
+    def test_mailbox_lookup_works_from_every_korean_format(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            app = create_app({
+                "TESTING": True,
+                "DATABASE_URL": "",
+                "DATABASE_PATH": os.path.join(tmpdir, "test.db"),
+                "DISABLE_SCHEDULER": True,
+                "RATE_LIMIT_ENABLED": False,
+                "LETTER_DELAY_MIN_MINUTES": 10,
+                "LETTER_DELAY_MAX_MINUTES": 10,
+            })
+            client = app.test_client()
+            res = client.post("/api/letters", json=make_payload(phone="010-3746-9738"))
+            self.assertEqual(res.status_code, 201)
+            letter_id = res.get_json()["letter"]["id"]
+
+            for variant in self.VARIANTS:
+                res = client.get("/api/mailbox", query_string={"phone": variant})
+                self.assertEqual(res.status_code, 200, variant)
+                data = res.get_json()
+                self.assertEqual([l["id"] for l in data["letters"]], [letter_id], variant)
+                self.assertEqual(data["phone_masked"], "••• ••• 9738", variant)
+
+
+class DatabaseUrlSelectionTests(unittest.TestCase):
+    """DATABASE_URL selects PostgreSQL; everything else stays on SQLite."""
+
+    def test_is_postgres_url(self):
+        for url in ("postgres://u:p@h/db", "postgresql://u:p@h/db", "  POSTGRESQL://u:p@h/db "):
+            self.assertTrue(is_postgres_url(url), url)
+        for url in ("", None, "   ", "santa.db", "/tmp/santa.db", "http://example.com", "mysql://u:p@h/db"):
+            self.assertFalse(is_postgres_url(url), url)
+
+    def test_normalize_database_url_rewrites_the_postgres_scheme_only(self):
+        self.assertEqual(
+            normalize_database_url("postgres://u:p@host:5432/db"),
+            "postgresql://u:p@host:5432/db",
+        )
+        self.assertEqual(
+            normalize_database_url("  postgresql://u:p@host/db?sslmode=require "),
+            "postgresql://u:p@host/db?sslmode=require",
+        )
+        self.assertEqual(normalize_database_url("santa.db"), "santa.db")
+
+    def test_database_reads_database_url_from_the_environment(self):
+        fake = _FakePgServer()
+        with mock.patch.object(db_module, "psycopg", fake.as_module()), \
+                mock.patch.dict(os.environ, {"DATABASE_URL": "postgres://u:p@host:5432/santa"}, clear=False):
+            db = Database("/tmp/ignored.db")
+        self.assertEqual(db.backend, "postgresql")
+        self.assertTrue(db.is_postgres)
+        self.assertIsNone(db.path)
+        self.assertEqual(db.url, "postgresql://u:p@host:5432/santa")
+
+    def test_explicit_empty_database_url_keeps_sqlite(self):
+        fake = _FakePgServer()
+        with tempfile.TemporaryDirectory() as tmpdir, \
+                mock.patch.object(db_module, "psycopg", fake.as_module()), \
+                mock.patch.dict(os.environ, {"DATABASE_URL": "postgres://u:p@host/db"}, clear=False):
+            path = os.path.join(tmpdir, "local.db")
+            db = Database(path, url="")
+            db.init()
+        self.assertEqual(db.backend, "sqlite")
+        self.assertEqual(db.path, path)
+        self.assertEqual(fake.connect_calls, [])
+
+    def test_blank_database_url_falls_back_to_sqlite(self):
+        with mock.patch.dict(os.environ, {"DATABASE_URL": "   "}, clear=False):
+            db = Database("/tmp/example.db")
+        self.assertEqual(db.backend, "sqlite")
+        self.assertEqual(db.path, "/tmp/example.db")
+
+    def test_missing_psycopg_gives_a_clear_error(self):
+        with mock.patch.object(db_module, "psycopg", None):
+            with self.assertRaises(RuntimeError) as ctx:
+                Database(url="postgresql://u:p@host/db")
+        self.assertIn("psycopg", str(ctx.exception))
+
+    def test_requirements_include_psycopg_binary(self):
+        requirements = read_asset("requirements.txt")
+        self.assertIn("psycopg[binary]", requirements)
+        self.assertIn("Flask", requirements)
+        self.assertIn("gunicorn", requirements)
+
+
+class _FakePgCursor:
+    def __init__(self, rows=None, rowcount=-1):
+        self._rows = list(rows or [])
+        self.rowcount = rowcount
+
+    def fetchone(self):
+        return self._rows[0] if self._rows else None
+
+    def fetchall(self):
+        return list(self._rows)
+
+
+class _FakePgTransaction:
+    def __init__(self, conn):
+        self.conn = conn
+
+    def __enter__(self):
+        self.conn.server.events.append("BEGIN")
+        return self.conn
+
+    def __exit__(self, exc_type, exc, tb):
+        self.conn.server.events.append("ROLLBACK" if exc_type else "COMMIT")
+        return False
+
+
+class _FakePgConnection:
+    """In-memory stand-in for a psycopg3 connection bound to a _FakePgServer."""
+
+    def __init__(self, server):
+        self.server = server
+        self.closed = False
+
+    def transaction(self):
+        return _FakePgTransaction(self)
+
+    def close(self):
+        self.closed = True
+
+    def execute(self, sql, params=None):
+        text = " ".join(sql.split())
+        if "?" in text:
+            raise AssertionError(f"SQLite placeholder used on PostgreSQL: {text}")
+        self.server.sql.append((text, params))
+        upper = text.upper()
+
+        if upper.startswith(("CREATE TABLE", "CREATE INDEX")):
+            self.server.ddl.append(text)
+            return _FakePgCursor()
+
+        if upper.startswith("INSERT INTO LETTERS"):
+            params = tuple(params or ())
+            row = {
+                "id": self.server.next_id,
+                "child_name": params[0],
+                "age": params[1],
+                "phone": params[2],
+                "letter_text": params[3],
+                "status": "scheduled",
+                "scheduled_at": params[4],
+                "delivered_at": None,
+                "reply_text": None,
+                "created_at": params[5],
+                "updated_at": params[6],
+            }
+            self.server.next_id += 1
+            self.server.rows.append(row)
+            if "RETURNING ID" in upper:
+                return _FakePgCursor([{"id": row["id"]}])
+            return _FakePgCursor(rowcount=1)
+
+        if upper.startswith("SELECT * FROM LETTERS WHERE ID ="):
+            letter_id = int(params[0])
+            return _FakePgCursor([dict(r) for r in self.server.rows if r["id"] == letter_id])
+
+        if upper.startswith("SELECT * FROM LETTERS WHERE PHONE ="):
+            phone, limit = params[0], int(params[1])
+            rows = [dict(r) for r in self.server.rows if r["phone"] == phone]
+            rows.sort(key=lambda r: (r["created_at"], r["id"]), reverse=True)
+            return _FakePgCursor(rows[:limit])
+
+        if upper.startswith("SELECT * FROM LETTERS WHERE STATUS = 'SCHEDULED'"):
+            now_iso = params[0]
+            phone = params[1] if len(params) > 1 else None
+            rows = [
+                dict(r) for r in self.server.rows
+                if r["status"] == "scheduled"
+                and r["scheduled_at"] <= now_iso
+                and (phone is None or r["phone"] == phone)
+            ]
+            rows.sort(key=lambda r: (r["scheduled_at"], r["id"]))
+            return _FakePgCursor(rows)
+
+        if upper.startswith("UPDATE LETTERS SET STATUS = 'DELIVERED'"):
+            reply_text, delivered_at, updated_at, letter_id = params
+            count = 0
+            for row in self.server.rows:
+                if row["id"] == int(letter_id) and row["status"] == "scheduled":
+                    row.update(
+                        status="delivered",
+                        reply_text=reply_text,
+                        delivered_at=delivered_at,
+                        updated_at=updated_at,
+                    )
+                    count += 1
+            return _FakePgCursor(rowcount=count)
+
+        raise AssertionError(f"Unhandled fake PostgreSQL statement: {text}")
+
+
+class _FakePgServer:
+    """Shared state behind a minimal fake psycopg3 module."""
+
+    def __init__(self):
+        self.rows = []
+        self.next_id = 1
+        self.ddl = []
+        self.sql = []
+        self.events = []
+        self.connect_calls = []
+
+    def connect(self, conninfo, **kwargs):
+        self.connect_calls.append((conninfo, kwargs))
+        return _FakePgConnection(self)
+
+    def as_module(self):
+        server = self
+
+        class _FakePsycopg:
+            @staticmethod
+            def connect(conninfo, **kwargs):
+                return server.connect(conninfo, **kwargs)
+
+        return _FakePsycopg
+
+
+class FakePostgresDatabaseTests(unittest.TestCase):
+    """The PostgreSQL branch emits PostgreSQL DDL/SQL with %s placeholders."""
+
+    def setUp(self):
+        self.server = _FakePgServer()
+        patcher = mock.patch.object(db_module, "psycopg", self.server.as_module())
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.db = Database("ignored.db", url="postgres://user:pass@db.example.com:5432/santa")
+
+    def test_init_creates_postgres_table_and_indexes(self):
+        self.db.init()
+        ddl = " ".join(self.server.ddl)
+        self.assertIn("CREATE TABLE IF NOT EXISTS letters", ddl)
+        self.assertIn("id SERIAL PRIMARY KEY", ddl)
+        self.assertIn("CREATE INDEX IF NOT EXISTS idx_letters_phone", ddl)
+        self.assertIn("idx_letters_phone_created", ddl)
+        self.assertIn("idx_letters_due", ddl)
+        self.assertNotIn("AUTOINCREMENT", ddl)
+        self.assertNotIn("PRAGMA", ddl)
+        conninfo, kwargs = self.server.connect_calls[0]
+        self.assertEqual(conninfo, "postgresql://user:pass@db.example.com:5432/santa")
+        self.assertEqual(kwargs.get("connect_timeout"), 10)
+        self.assertIn("row_factory", kwargs)
+        self.assertIn("COMMIT", self.server.events)
+
+    def test_create_letter_uses_percent_placeholders_and_returning_id(self):
+        self.db.init()
+        letter = self.db.create_letter(
+            child_name="Emma",
+            age="7",
+            phone="821037469738",
+            letter_text="Dear Santa, a telescope please!",
+            delay_seconds=600,
+            now=from_iso("2026-12-26T00:00:00Z"),
+        )
+        self.assertEqual(letter["id"], 1)
+        self.assertEqual(letter["status"], "scheduled")
+        self.assertEqual(letter["scheduled_at"], "2026-12-26T00:10:00Z")
+        insert_sql = [s for s, _ in self.server.sql if s.upper().startswith("INSERT")][0]
+        self.assertIn("RETURNING id", insert_sql)
+        self.assertEqual(insert_sql.count("%s"), 7)
+        self.assertNotIn("?", insert_sql)
+        self.assertIn("BEGIN", self.server.events)
+        self.assertIn("COMMIT", self.server.events)
+
+    def test_due_letters_claim_and_phone_listing_work_on_postgres(self):
+        self.db.init()
+        now = from_iso("2026-12-26T00:00:00Z")
+        first = self.db.create_letter(
+            child_name="Emma", age="7", phone="821037469738",
+            letter_text="Dear Santa, a telescope please!", delay_seconds=600, now=now,
+        )
+        second = self.db.create_letter(
+            child_name="Liam", age=None, phone="15550101234",
+            letter_text="Teddy bear please, Santa!", delay_seconds=600, now=now,
+        )
+        self.assertEqual(self.db.due_letters(to_iso(now + timedelta(minutes=5))), [])
+        due = self.db.due_letters(to_iso(now + timedelta(minutes=10)))
+        self.assertEqual([l["id"] for l in due], [first["id"], second["id"]])
+        due_korean = self.db.due_letters(to_iso(now + timedelta(minutes=10)), phone="821037469738")
+        self.assertEqual([l["id"] for l in due_korean], [first["id"]])
+
+        self.assertTrue(self.db.claim_letter_delivery(first["id"], "Dear Emma...", now=now + timedelta(minutes=10)))
+        self.assertFalse(self.db.claim_letter_delivery(first["id"], "again", now=now + timedelta(minutes=11)))
+        stored = self.db.get_letter(first["id"])
+        self.assertEqual(stored["status"], "delivered")
+        self.assertEqual(stored["reply_text"], "Dear Emma...")
+        self.assertEqual(stored["delivered_at"], "2026-12-26T00:10:00Z")
+        self.assertEqual([l["id"] for l in self.db.list_letters_by_phone("821037469738")], [first["id"]])
+        self.assertEqual([l["id"] for l in self.db.due_letters(to_iso(now + timedelta(minutes=10)))], [second["id"]])
+
+
+class FakePostgresAppFlowTests(unittest.TestCase):
+    """The Flask app works end to end when DATABASE_URL points at PostgreSQL."""
+
+    def setUp(self):
+        self.server = _FakePgServer()
+        patcher = mock.patch.object(db_module, "psycopg", self.server.as_module())
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.app = create_app({
+            "TESTING": True,
+            "DATABASE_URL": "postgres://user:pass@db.example.com/santa",
+            "DISABLE_SCHEDULER": True,
+            "RATE_LIMIT_ENABLED": False,
+            "LETTER_DELAY_MIN_MINUTES": 10,
+            "LETTER_DELAY_MAX_MINUTES": 10,
+        })
+        self.client = self.app.test_client()
+
+    def test_health_reports_postgresql_backend(self):
+        res = self.client.get("/api/health")
+        self.assertEqual(res.status_code, 200)
+        data = res.get_json()
+        self.assertEqual(data["database"], "postgresql")
+        self.assertEqual(self.server.connect_calls[0][0], "postgresql://user:pass@db.example.com/santa")
+
+    def test_letter_is_found_and_delivered_from_any_device_or_phone_format(self):
+        res = self.client.post("/api/letters", json=make_payload(phone="010-3746-9738"))
+        self.assertEqual(res.status_code, 201)
+        letter_id = res.get_json()["letter"]["id"]
+
+        for variant in ("01037469738", "+82 10-3746-9738", "+82 10 3746 9738", "82 10-3746-9738"):
+            res = self.client.get("/api/mailbox", query_string={"phone": variant})
+            self.assertEqual(res.status_code, 200, variant)
+            data = res.get_json()
+            self.assertEqual([l["id"] for l in data["letters"]], [letter_id], variant)
+            self.assertEqual(data["phone_masked"], "••• ••• 9738", variant)
+            self.assertEqual(data["letters"][0]["status"], "scheduled", variant)
+
+        other = self.client.get("/api/mailbox", query_string={"phone": "010-0000-0000"})
+        self.assertEqual(other.get_json()["letters"], [])
+
+        # Once the delivery time arrives, the next mailbox read delivers the reply.
+        self.server.rows[0]["scheduled_at"] = to_iso(utcnow() - timedelta(seconds=5))
+        res = self.client.get("/api/mailbox", query_string={"phone": "821037469738"})
+        data = res.get_json()
+        self.assertEqual(data["letters"][0]["status"], "delivered")
+        reply = data["letters"][0]["reply_text"]
+        self.assertTrue(reply)
+        self.assertIn("Emma", reply)
+
+
+@unittest.skipUnless(os.environ.get("TEST_DATABASE_URL"), "set TEST_DATABASE_URL to run real PostgreSQL tests")
+class PostgresIntegrationTests(unittest.TestCase):
+    """Opt-in end-to-end checks against a real PostgreSQL server."""
+
+    def setUp(self):
+        self.url = os.environ["TEST_DATABASE_URL"]
+        self.db = Database(url=self.url)
+        self.db.init()
+        with self.db.writer() as conn:
+            conn.execute("DELETE FROM letters")
+
+    def test_letter_lifecycle_on_real_postgres(self):
+        self.assertEqual(self.db.backend, "postgresql")
+        now = utcnow()
+        letter = self.db.create_letter(
+            child_name="Emma", age="7", phone="821037469738",
+            letter_text="Dear Santa, a telescope please!", delay_seconds=60, now=now,
+        )
+        self.assertIsInstance(letter["id"], int)
+        self.assertEqual(letter["status"], "scheduled")
+        self.assertEqual([l["id"] for l in self.db.list_letters_by_phone("821037469738")], [letter["id"]])
+        self.assertEqual(
+            [l["id"] for l in self.db.due_letters(to_iso(now + timedelta(seconds=60)))],
+            [letter["id"]],
+        )
+        self.assertTrue(
+            self.db.claim_letter_delivery(letter["id"], "Dear Emma...", now=now + timedelta(seconds=61))
+        )
+        self.assertFalse(self.db.claim_letter_delivery(letter["id"], "again"))
+        stored = self.db.get_letter(letter["id"])
+        self.assertEqual(stored["status"], "delivered")
+        self.assertEqual(stored["reply_text"], "Dear Emma...")
+
+        app = create_app({
+            "TESTING": True,
+            "DATABASE_URL": self.url,
+            "DISABLE_SCHEDULER": True,
+            "RATE_LIMIT_ENABLED": False,
+        })
+        client = app.test_client()
+        res = client.get("/api/mailbox", query_string={"phone": "010-3746-9738"})
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual([l["id"] for l in res.get_json()["letters"]], [letter["id"]])
+        self.assertEqual(res.get_json()["letters"][0]["status"], "delivered")
 
 
 if __name__ == "__main__":

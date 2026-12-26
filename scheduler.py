@@ -7,7 +7,7 @@ Two ways delivery happens:
   * background— ``start_background_scheduler(app)`` runs a daemon thread that
                 ticks every few seconds to deliver letters at their scheduled
                 time. Only one process runs it, guarded by a file lock next to
-                the SQLite database.
+                DATABASE_PATH (``<DATABASE_PATH>.scheduler.lock``).
 """
 from __future__ import annotations
 
@@ -78,7 +78,7 @@ def start_background_scheduler(app, interval: float | None = None):
     if interval is None:
         interval = float(app.config.get("SCHEDULER_INTERVAL", 15))
 
-    lock_path = os.path.abspath(app.config["DATABASE_PATH"]) + ".scheduler.lock"
+    lock_path = os.path.abspath(app.config["DATABASE_PATH"] or "santa.db") + ".scheduler.lock"
     lock_handle = _acquire_lock(lock_path)
     if lock_handle is None:
         app.logger.info("Scheduler already running in another process; skipping.")
