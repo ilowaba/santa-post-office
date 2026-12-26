@@ -6,10 +6,11 @@ lines are synthesized on the server instead:
   1. **OpenAI TTS** (``gpt-4o-mini-tts`` with a gentle-grandpa instruction) when
      ``OPENAI_API_KEY`` is set.
   2. **edge-tts** (Microsoft Neural voices, free, no API key) — the default
-     out-of-the-box provider. The tuned voice is ``en-US-AndrewNeural``
-     (Conversation · Warm, Authentic, Honest) at ``rate=-12%`` and
-     ``pitch=-8Hz``: about 111 Hz median pitch and ~164 words per minute —
-     a deep, unhurried, very kind American grandfather reading to a child.
+     out-of-the-box provider. The tuned voice is ``en-US-ChristopherNeural``
+     (News, Novel · Reliable, Authority — a deep, mature American storyteller)
+     at ``rate=-12%`` and ``pitch=-26Hz``: about 100 Hz median pitch and
+     ~136-141 words per minute — a genuinely deep, unhurried, kind
+     70-year-old American grandfather reading to a child.
   3. If every provider fails, ``synthesize`` returns ``None`` and the front-end
      falls back to the browser voice as a last resort.
 
@@ -48,18 +49,19 @@ log = logging.getLogger("santa_tts")
 # Voice tuning — a kind, unhurried 70-year-old American grandfather
 # ---------------------------------------------------------------------------
 
-DEFAULT_EDGE_VOICE = "en-US-AndrewNeural"   # Warm, authentic US male (Conversation)
-DEFAULT_EDGE_RATE = "-12%"                 # ~164 wpm — gently unhurried
-DEFAULT_EDGE_PITCH = "-8Hz"                # ~111 Hz — deep grandpa register, no distortion
+DEFAULT_EDGE_VOICE = "en-US-ChristopherNeural"  # deep, mature US male storyteller (grandpa)
+DEFAULT_EDGE_RATE = "-12%"                       # ~136-141 wpm — gently unhurried
+DEFAULT_EDGE_PITCH = "-26Hz"                     # ~100 Hz median — deep 70s grandpa register
 
 DEFAULT_OPENAI_TTS_MODEL = "gpt-4o-mini-tts"
-DEFAULT_OPENAI_TTS_VOICE = "ash"           # warm, easy-going American male
-DEFAULT_OPENAI_TTS_SPEED = "0.92"
+DEFAULT_OPENAI_TTS_VOICE = "onyx"               # deepest, richest American male voice
+DEFAULT_OPENAI_TTS_SPEED = "0.88"
 
 SANTA_TTS_INSTRUCTIONS = (
-    "Speak as Santa Claus: a warm, gentle, unhurried 70-year-old American grandfather. "
-    "Use a deep, kind, soft voice with natural pacing, gentle pauses between thoughts "
-    "and a warm smile in the voice. Slow down a little and sound like a real loving "
+    "Speak as Santa Claus: a deep-voiced, warm, gentle, unhurried 70-year-old American "
+    "grandfather, the oldest and kindest voice in the room. Use a low, rich, resonant, "
+    "slightly gravelly old-grandpa voice with natural pacing, gentle pauses between "
+    "thoughts and a warm smile in the voice. Slow down and sound like a real loving "
     "grandpa talking on the phone to a young child — never like a narrator, announcer, "
     "robot or AI assistant."
 )

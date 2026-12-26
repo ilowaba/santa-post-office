@@ -1409,8 +1409,8 @@
         refreshVoices();
         const utterance = new SpeechSynthesisUtterance(plain);
         utterance.lang = 'en-US';
-        utterance.pitch = 0.62; // a warm grandpa Santa voice
-        utterance.rate = 0.88;  // unhurried, like a kind 70-year-old grandpa
+        utterance.pitch = 0.52; // deep, thick 70-year-old grandpa Santa voice
+        utterance.rate = 0.84;  // slow and unhurried, like a kind old grandpa
         utterance.volume = 1;
         const voice = pickSantaVoice();
         if (voice) {

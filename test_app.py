@@ -163,6 +163,9 @@ class SantaAppTestCase(unittest.TestCase):
             "base64ToBlobUrl",
             "primeSantaAudio",
             "SILENT_WAV",
+            # Deeper, slower last-resort browser voice for a 70s grandpa
+            "utterance.pitch = 0.52",
+            "utterance.rate = 0.84",
         ):
             self.assertIn(marker, js, marker)
 
@@ -1217,6 +1220,93 @@ class SantaAiFallbackTests(unittest.TestCase):
         self.assertIn("christmas", farewell["reply"].lower())
         self.assertIn("emma", farewell["reply"].lower())
 
+    def test_analyze_letter_detects_growing_up_and_mom_dad_helper_talk(self):
+        for text in (
+            "Dear Santa, I am turning 11 next year. Will you still visit me?",
+            "I miss your visits so much.",
+            "My mom and dad are your helpers now.",
+            "My parents told me you won't come anymore when I'm eleven.",
+            "I am too old for Santa now.",
+        ):
+            self.assertTrue(santa_ai.analyze_letter(text)["growing_up"], text)
+        for text in (
+            "Dear Santa, I want to be a firefighter when I grow up. I would like a telescope.",
+            "I helped my mom set the table.",
+            "When I grow up, I want to be an astronaut.",
+            "My brother is 11 years old and likes trains.",
+            "I have 11 candy canes.",
+        ):
+            self.assertFalse(santa_ai.analyze_letter(text)["growing_up"], text)
+
+    def test_growing_up_letter_shares_the_mom_and_dad_helper_secret(self):
+        letter_text = (
+            "Dear Santa, I am turning 11 next year. Mom and Dad said you won't visit anymore, "
+            "but I miss your visits so much. I have been good and helped my mom. "
+            "I would like a telescope for Christmas."
+        )
+        reply = santa_ai.build_letter_reply("Jun", "10", letter_text, seed=7)
+        lower = reply.lower()
+        self.assertIn("mom and dad", lower)
+        self.assertIn("trusted north pole helpers", lower)
+        self.assertIn("always answer", lower)
+        self.assertIn("call", lower)
+        self.assertIn("heart", lower)
+        self.assertIn("telescope", lower)
+        self.assertIn("10 years old", lower)
+
+    def test_growing_up_fallback_chat_reassures_with_heart_and_letters(self):
+        letter = {
+            "id": 5,
+            "child_name": "Emma",
+            "age": "10",
+            "letter_text": GOOD_LETTER,
+        }
+        for message in (
+            "I am turning 11 next week. Will you still visit me?",
+            "My mom and dad are helping you now",
+            "I am too old for Santa now",
+            "I don't want to grow up",
+        ):
+            reply = santa_ai.chat_reply(letter, [], message)
+            text = reply["reply"]
+            self.assertEqual(reply["source"], "fallback")
+            self.assertFalse(reply["end_call"])
+            self.assertFalse(any(ord(ch) > 0x2500 for ch in text), text)
+            self.assertLessEqual(len(text.split()), 55, text)
+            lower = text.lower()
+            self.assertTrue(
+                "north pole helpers" in lower or "christmas magic" in lower, text
+            )
+            self.assertIn("always", lower)
+            self.assertTrue("call" in lower and "letters" in lower, text)
+            self.assertTrue("heart" in lower or "never forget" in lower, text)
+            # 1-3 natural spoken sentences for the call.
+            self.assertLessEqual(text.count("."), 3, text)
+
+        miss = santa_ai.chat_reply(letter, [], "I miss you Santa")
+        self.assertIn("miss", miss["reply"].lower())
+        self.assertIn("always answer", miss["reply"].lower())
+        self.assertIn("call", miss["reply"].lower())
+
+        dream = santa_ai.chat_reply(
+            {"id": 5, "child_name": "Emma", "age": "10", "letter_text": "I want a telescope."},
+            [],
+            "When I grow up I want to be a firefighter.",
+        )
+        self.assertIn("firefighter", dream["reply"].lower())
+        self.assertNotIn("north pole helpers", dream["reply"].lower())
+
+    def test_prompts_carry_growing_up_warmth_in_shared_persona(self):
+        letter = {"id": 7, "child_name": "Emma", "age": "10", "letter_text": GOOD_LETTER}
+        chat_prompt = santa_ai._chat_system_prompt(letter)
+        letter_prompt = santa_ai._letter_system_prompt()
+        for prompt in (chat_prompt, letter_prompt):
+            self.assertIn(santa_ai.SANTA_PERSONA, prompt)
+            self.assertIn("trusted North Pole helpers", prompt)
+            self.assertIn("turns eleven", prompt)
+            self.assertIn("always answer their letters", prompt)
+            self.assertIn("70-year-old American grandfather", prompt)
+
 
 class TtsModuleTests(unittest.TestCase):
     """Unit tests for Santa's server-side Neural TTS (all network calls mocked)."""
@@ -1260,9 +1350,9 @@ class TtsModuleTests(unittest.TestCase):
             info = tts.status_info()
             self.assertEqual(info["provider"], "edge")
             self.assertTrue(info["available"])
-            self.assertEqual(info["voice"], "en-US-AndrewNeural")
+            self.assertEqual(info["voice"], "en-US-ChristopherNeural")
             self.assertEqual(info["rate"], "-12%")
-            self.assertEqual(info["pitch"], "-8Hz")
+            self.assertEqual(info["pitch"], "-26Hz")
             self.assertEqual(info["fallback"], "browser")
 
     def test_openai_tts_is_used_automatically_when_key_is_set(self):
@@ -1272,7 +1362,7 @@ class TtsModuleTests(unittest.TestCase):
             info = tts.status_info()
             self.assertEqual(info["provider"], "openai")
             self.assertEqual(info["openai_model"], "gpt-4o-mini-tts")
-            self.assertEqual(info["openai_voice"], "ash")
+            self.assertEqual(info["openai_voice"], "onyx")
             self.assertEqual(info["fallback"], "edge")
 
     def test_tts_provider_override_and_disable(self):
@@ -1297,11 +1387,11 @@ class TtsModuleTests(unittest.TestCase):
         self.assertEqual(result["provider"], "edge")
         self.assertEqual(result["mime"], "audio/mpeg")
         self.assertEqual(result["audio"], b"ID3-EDGE-MP3-AUDIO")
-        self.assertEqual(result["voice"], "en-US-AndrewNeural")
+        self.assertEqual(result["voice"], "en-US-ChristopherNeural")
         self.assertEqual(len(calls), 1)
-        self.assertEqual(calls[0]["voice"], "en-US-AndrewNeural")
+        self.assertEqual(calls[0]["voice"], "en-US-ChristopherNeural")
         self.assertEqual(calls[0]["rate"], "-12%")
-        self.assertEqual(calls[0]["pitch"], "-8Hz")
+        self.assertEqual(calls[0]["pitch"], "-26Hz")
         self.assertEqual(calls[0]["text"], "Well now, hello there, Emma.")
 
     def test_edge_voice_settings_can_be_overridden_by_env(self):
@@ -1408,15 +1498,17 @@ class TtsModuleTests(unittest.TestCase):
                 mock.patch("tts.urllib.request.urlopen", new=fake_urlopen):
             result = tts.synthesize("Well now, hello there.")
         self.assertEqual(result["provider"], "openai")
-        self.assertEqual(result["voice"], "ash")
+        self.assertEqual(result["voice"], "onyx")
         self.assertTrue(captured["url"].endswith("/audio/speech"), captured["url"])
         self.assertEqual(captured["auth"], "Bearer sk-test-123")
         body = captured["body"]
         self.assertEqual(body["model"], "gpt-4o-mini-tts")
-        self.assertEqual(body["voice"], "ash")
+        self.assertEqual(body["voice"], "onyx")
         self.assertEqual(body["response_format"], "mp3")
         self.assertIn("70-year-old American grandfather", body["instructions"])
-        self.assertEqual(body["speed"], 0.92)
+        self.assertIn("deep-voiced", body["instructions"])
+        self.assertIn("low, rich, resonant", body["instructions"])
+        self.assertEqual(body["speed"], 0.88)
         self.assertEqual(body["input"], "Well now, hello there.")
 
     def test_openai_failure_falls_back_to_edge_tts(self):
@@ -1455,7 +1547,7 @@ class CallTtsApiTests(unittest.TestCase):
         self.addCleanup(mock.patch.stopall)
         self.addCleanup(self.tmpdir.cleanup)
 
-    def _audio_entry(self, provider="edge", voice="en-US-AndrewNeural"):
+    def _audio_entry(self, provider="edge", voice="en-US-ChristopherNeural"):
         return {
             "audio": self.FAKE_AUDIO,
             "mime": "audio/mpeg",
@@ -1479,7 +1571,7 @@ class CallTtsApiTests(unittest.TestCase):
         self.assertIsNotNone(audio)
         self.assertEqual(audio["mime"], "audio/mpeg")
         self.assertEqual(audio["provider"], "edge")
-        self.assertEqual(audio["voice"], "en-US-AndrewNeural")
+        self.assertEqual(audio["voice"], "en-US-ChristopherNeural")
         self.assertEqual(base64.b64decode(audio["audio_base64"]), self.FAKE_AUDIO)
         synthesized_text = self.synth.call_args[0][0]
         self.assertIn("Well now", synthesized_text)
@@ -1565,9 +1657,9 @@ class CallTtsApiTests(unittest.TestCase):
             health = self.client.get("/api/health").get_json()
         info = health["tts"]
         self.assertEqual(info["provider"], "edge")
-        self.assertEqual(info["voice"], "en-US-AndrewNeural")
+        self.assertEqual(info["voice"], "en-US-ChristopherNeural")
         self.assertEqual(info["rate"], "-12%")
-        self.assertEqual(info["pitch"], "-8Hz")
+        self.assertEqual(info["pitch"], "-26Hz")
         self.assertTrue(info["available"])
 
     def test_tts_endpoint_is_rate_limited(self):

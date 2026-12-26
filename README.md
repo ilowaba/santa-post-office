@@ -15,7 +15,7 @@ It runs with **zero API keys** and **zero phone bills**: Santa's replies and con
 |---|---|
 | **Write a Letter** | Child's name, optional age, parent's phone number, the letter (on lined letter paper), and a choice of *Letter reply* or *Santa's call*. Clear notice that calls are limited to 1 per phone number per day. |
 | **Santa's Mailbox** | Look up by phone number. Shows every letter with a live countdown ("Santa's reply arrives in about 23 min"), a progress bar, and an automatic refresh when the hour is up (or sooner). Delivered letters open as a full handwritten letter card. |
-| **Santa's Call** | Lists call requests: scheduled (countdown), ringing, or completed (with a saved transcript). The **free in-app voice call** shows a full-screen phone-style incoming call (Santa avatar, "North Pole · Free Voice Call", synthesized Web Audio jingle, green Answer / red Decline), then the active call screen: live timer (`00:00`), animated speaking/listening rings + voice bars ("Santa is speaking…" / "Listening to you…"), **Mute** mic, **Speaker** voice toggle, collapsible **Live Captions** (live subtitles of Santa's line), **Tap to speak** voice input with hands-free auto-listen after Santa finishes (`en-US`), **End Call**, and a typed fallback. **Santa's voice**: a warm, slow, kind 70-year-old American grandpa — `en-US-AndrewNeural` at `rate=-12%`, `pitch=-8Hz` (~111 Hz, ~164 wpm), synthesized on the server as MP3 and played through one reused `<audio>` element unlocked on the Answer tap (iOS Safari-safe). |
+| **Santa's Call** | Lists call requests: scheduled (countdown), ringing, or completed (with a saved transcript). The **free in-app voice call** shows a full-screen phone-style incoming call (Santa avatar, "North Pole · Free Voice Call", synthesized Web Audio jingle, green Answer / red Decline), then the active call screen: live timer (`00:00`), animated speaking/listening rings + voice bars ("Santa is speaking…" / "Listening to you…"), **Mute** mic, **Speaker** voice toggle, collapsible **Live Captions** (live subtitles of Santa's line), **Tap to speak** voice input with hands-free auto-listen after Santa finishes (`en-US`), **End Call**, and a typed fallback. **Santa's voice**: a warm, slow, kind 70-year-old American grandpa — `en-US-ChristopherNeural` at `rate=-12%`, `pitch=-26Hz` (~100 Hz, ~136–141 wpm), synthesized on the server as MP3 and played through one reused `<audio>` element unlocked on the Answer tap (iOS Safari-safe). |
 | **Demo / test mode** | A clearly labelled toggle on the form ("Skip the 1-hour wait") plus "⚡ Get it now (demo)" / "⚡ Ring now (demo)" buttons for pending items, so the whole flow can be experienced instantly. **Demo-mode calls are unlimited** (no 1-per-day limit and they never consume the real daily call). Disable with `DEMO_MODE=false`. |
 | **Delivery engine** | Letters and calls are scheduled 1–55 minutes ahead (always ≤ 1 hour). A background thread delivers them on time; API reads also process due items so the mailbox is always correct even without the thread. |
 | **Real phone calls (opt-in)** | Twilio Voice outbound call + TwiML webhooks (`en-US`) driving a spoken, turn-by-turn conversation with `santa_ai.chat_reply`. Off by default — requires `ENABLE_TWILIO_PSTN=true` **and** Twilio credentials. |
@@ -78,9 +78,9 @@ Child ──POST /api/letters──▶ Flask ──▶ SQLite (status = schedule
 
 Santa sounds like a warm, unhurried, deeply kind **70-year-old American grandfather** — never like a robotic browser voice:
 
-1. **OpenAI TTS** (`gpt-4o-mini-tts`, voice `ash`, speed `0.92`) with the instruction *"Speak as Santa Claus: a warm, gentle, unhurried 70-year-old American grandfather…"* — used automatically when `OPENAI_API_KEY` is set.
-2. **edge-tts** (Microsoft Neural voices, free, no API key) — the default. Tuned to `en-US-AndrewNeural` (Conversation · Warm, Authentic, Honest) with `rate="-12%"` and `pitch="-8Hz"`: ~111 Hz median pitch and ~164 wpm — deep, slow, gentle and natural.
-3. **Browser `speechSynthesis`** (lower pitch, slower rate) — only as a last-resort fallback if both providers fail.
+1. **OpenAI TTS** (`gpt-4o-mini-tts`, voice `onyx`, speed `0.88`) with the instruction *"Speak as Santa Claus: a deep-voiced, warm, gentle, unhurried 70-year-old American grandfather, the oldest and kindest voice in the room…"* — used automatically when `OPENAI_API_KEY` is set.
+2. **edge-tts** (Microsoft Neural voices, free, no API key) — the default. Tuned to `en-US-ChristopherNeural` (News, Novel · Reliable, Authority — a deep, mature American storyteller) with `rate="-12%"` and `pitch="-26Hz"`: ~100 Hz median pitch and ~136–141 wpm — a genuinely deep, slow, warm 70s grandfather.
+3. **Browser `speechSynthesis`** (`pitch = 0.52`, `rate = 0.84`) — only as a last-resort fallback if both providers fail.
 
 The MP3 is returned as base64 inside `/api/call/start` (`greeting_audio`) and `/api/call/chat` (`audio`) — no filesystem, no extra round-trip — and played through one reused `<audio>` element that is unlocked silently inside the **Answer** tap (iOS Safari autoplay policy). Live Captions follow the audio's real playback progress; **Speaker** mutes it; **End Call** stops it instantly; listening starts automatically when the audio ends. Synthesized lines are cached in memory (LRU, 64 lines) so repeats are instant. edge-tts uses one shared IPv4 connection (DNS cached), a short first-audio deadline, and a hedged parallel stream when the first connection stays silent — so Microsoft's occasional stalled connection is hidden or fails fast. After three failed lines in a row a 45-second circuit breaker lets calls drop straight to the browser voice instead of making anyone wait.
 
@@ -105,12 +105,12 @@ Copy `.env.example` to `.env`. Every key is optional.
 | `OPENAI_MODEL` | `gpt-4o-mini` | OpenAI model name. |
 | `OPENAI_BASE_URL` | `https://api.openai.com/v1` | For OpenAI-compatible endpoints (Azure proxies, etc.). |
 | `TTS_PROVIDER` | `auto` | Santa's voice engine: `auto` (OpenAI TTS when `OPENAI_API_KEY` is set, else free `edge-tts`), `edge`, `openai`, or `off` (browser voice only). |
-| `EDGE_TTS_VOICE` | `en-US-AndrewNeural` | edge-tts voice — warm, authentic US male (70s grandpa). Try `en-US-ChristopherNeural` or `en-US-BrianNeural` for a different flavour. |
-| `EDGE_TTS_RATE` | `-12%` | Speaking rate — gently unhurried (~164 wpm). |
-| `EDGE_TTS_PITCH` | `-8Hz` | Pitch — deeper grandpa register (~111 Hz) without distortion. |
+| `EDGE_TTS_VOICE` | `en-US-ChristopherNeural` | edge-tts voice — deep, mature US male storyteller (70s grandpa). Try `en-US-EricNeural` for a lower, drier alternative. |
+| `EDGE_TTS_RATE` | `-12%` | Speaking rate — gently unhurried (~136–141 wpm). |
+| `EDGE_TTS_PITCH` | `-26Hz` | Pitch — deep 70s grandpa register (~100 Hz) without distortion. |
 | `OPENAI_TTS_MODEL` | `gpt-4o-mini-tts` | OpenAI TTS model (supports natural-language tone `instructions`). |
-| `OPENAI_TTS_VOICE` | `ash` | OpenAI TTS voice (warm US male; `onyx` is deeper). |
-| `OPENAI_TTS_SPEED` | `0.92` | OpenAI TTS speed — slowed a little for a grandpa feel. |
+| `OPENAI_TTS_VOICE` | `onyx` | OpenAI TTS voice (deepest, richest US male). |
+| `OPENAI_TTS_SPEED` | `0.88` | OpenAI TTS speed — slowed down for a grandpa feel. |
 | `RATE_LIMIT_TTS_PER_MINUTE` | `90` | `/api/call/tts` voice lines per IP per minute. |
 | `ENABLE_TWILIO_PSTN` | `false` | Set to `true` to opt in to real Twilio **PSTN** phone calls (requires the three Twilio credentials below). When unset/false the free in-app voice call is always used, even if `TWILIO_*` env vars exist. |
 | `TWILIO_ACCOUNT_SID` / `TWILIO_AUTH_TOKEN` / `TWILIO_PHONE_NUMBER` | *(empty)* | Twilio credentials for the opt-in PSTN phone call. `TWILIO_PHONE_NUMBER` in `+1…` format. |
@@ -250,6 +250,7 @@ The suite (77 tests, no network needed) uses Flask's test client and a temporary
 - rate limits
 - built-in Santa persona (letter analysis, personalised letter, context-aware chat) and OpenAI-unreachable fallback
 - 70-year-old American grandpa persona (prompt rules, fallback greeting and chat voice, no emojis for TTS)
+- growing-up warmth: when a child mentions turning 11, missing Santa's visits, or Mom & Dad helping Santa, Santa gently shares the North Pole secret that Mom & Dad become his trusted helpers for Christmas Eve deliveries — and reassures the child that his heart is always with them and that he will always answer their letters and call them (in prompts and fallback letter/chat)
 - server Neural TTS: provider selection (edge by default, OpenAI when a key is set, `off`), tuned grandpa voice settings, retries, cache, base64 payload, OpenAI `instructions`, edge fallback
 - TTS API: `greeting_audio` on `/api/call/start`, `audio` on `/api/call/chat`, `POST /api/call/tts`, graceful browser-voice fallback when TTS fails, validation and rate limit
 
