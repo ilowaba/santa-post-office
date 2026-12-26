@@ -3,9 +3,10 @@
 Children write a letter to Santa. They choose:
   * a handwritten reply letter that arrives in "Santa's Mailbox" within an
     hour (delivered by the built-in scheduler / on-read processing), or
-  * a phone call from Santa within an hour (one call per phone number per
-    day), with a real-time conversation (Twilio Voice, or the built-in web
-    call simulator that needs no API keys).
+  * a free in-app voice call from Santa (within an hour, one call per phone
+    number per day; unlimited in demo mode), with a real-time conversation
+    right inside the app. Twilio PSTN phone calls are an opt-in extra that
+    only activates with ENABLE_TWILIO_PSTN=true plus Twilio credentials.
 
 Run locally:   python app.py
 Production:    gunicorn --workers 1 --threads 8 --bind 0.0.0.0:$PORT app:app
@@ -205,8 +206,19 @@ def _friendly_call_error(raw: str | None) -> str | None:
         return None
     return (
         "We couldn't place the phone call to your number this time. "
-        "No worries—you can still answer Santa's call right here in your browser!"
+        "No worries—you can still answer Santa's call right here in the app!"
     )
+
+
+def _call_mode_fields() -> dict:
+    """Feature flags describing how Santa's calls are delivered."""
+    pstn = voice_call.pstn_enabled()
+    return {
+        "call_mode": "phone" if pstn else "in_app",
+        "pstn_enabled": pstn,
+        "in_app_call_free": True,
+        "twilio_configured": voice_call.twilio_configured(),
+    }
 
 
 def letter_view(letter: dict) -> dict:
@@ -316,7 +328,7 @@ def register_routes(flask_app: Flask) -> None:
             "app": "Santa's Post Office",
             "demo_enabled": bool(cfg["DEMO_ENABLED"]),
             "openai_enabled": santa_ai.openai_enabled(),
-            "twilio_configured": voice_call.twilio_configured(),
+            **_call_mode_fields(),
             "max_letter_length": cfg["MAX_LETTER_LENGTH"],
             "min_letter_length": cfg["MIN_LETTER_LENGTH"],
             "max_chat_message": cfg["MAX_CHAT_MESSAGE"],
@@ -412,9 +424,11 @@ def register_routes(flask_app: Flask) -> None:
                 message = "Your letter is on its way to the North Pole! Santa's handwritten reply will appear in your mailbox within the hour."
         else:
             if demo:
-                message = "Your call request is ready! Answer Santa's call now."
-            else:
+                message = "Your call request is ready! Answer Santa's call now—it's free, right here in the app."
+            elif voice_call.pstn_enabled():
                 message = "Your call request reached the North Pole! Santa will call your phone within the hour."
+            else:
+                message = "Your call request reached the North Pole! Santa will call you right here in the app within the hour—free!"
 
         return jsonify({
             "ok": True,
@@ -446,7 +460,7 @@ def register_routes(flask_app: Flask) -> None:
             "letters": [letter_view(l) for l in letters],
             "call_used_today": calls_today > 0,
             "demo_enabled": bool(current_app.config["DEMO_ENABLED"]),
-            "twilio_configured": voice_call.twilio_configured(),
+            **_call_mode_fields(),
             "server_time": to_iso(now),
             "today_kst": kst_day_label(now),
         })
@@ -472,7 +486,7 @@ def register_routes(flask_app: Flask) -> None:
         if letter["delivery_type"] == "letter":
             message = "Santa's handwritten reply is here!"
         elif letter["status"] == "delivered":
-            message = "Santa's call is ready! Answer it from the Santa's Call tab."
+            message = "Santa's call is ready! Answer it from the Santa's Call tab—it's free, right here in the app."
         else:
             message = "This call has already been completed."
 

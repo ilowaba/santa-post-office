@@ -98,7 +98,6 @@
   const state = {
     health: null,
     demoEnabled: true,
-    twilioConfigured: false,
     phone: localStorage.getItem('santa_phone') || '',
     currentTab: 'write',
     mailbox: null,
@@ -110,6 +109,7 @@
     autoRung: new Set(),
     lastDeadlineFire: 0,
     phoneCallUsedToday: false,
+    pstnEnabled: false,
     call: {
       phase: 'idle', // idle | ringing | talking | ended
       letter: null,
@@ -118,16 +118,23 @@
       sending: false,
       listening: false,
       speaking: false,
-      muted: false,
+      speakerOn: true,   // play Santa's voice aloud (Speaker toggle)
+      micMuted: false,   // microphone muted — no speech capture (Mute toggle)
+      captionsOn: true,  // Live Captions panel expanded
+      primed: false,     // speechSynthesis primed inside a user gesture (iOS)
       timerHandle: null,
       startedAt: 0,
       ringHandle: null,
       ringCtx: null,
       recognition: null,
       sttSupported: false,
-      autoListen: false,
+      autoListen: true,
       pendingFinal: '',
+      listenRetries: 0,
       voices: [],
+      captionTimer: null,
+      captionFull: [],
+      speakFinish: null,
     },
   };
 
@@ -198,15 +205,28 @@
     declineCallBtn: $('declineCallBtn'),
     answerCallBtn: $('answerCallBtn'),
     callTimer: $('callTimer'),
+    callCaptions: $('callCaptions'),
+    liveCaption: $('liveCaption'),
+    liveCaptionTag: $('liveCaptionTag'),
+    liveCaptionText: $('liveCaptionText'),
     muteBtn: $('muteBtn'),
+    muteBtnIcon: $('muteBtnIcon'),
+    muteBtnLabel: $('muteBtnLabel'),
+    speakerBtn: $('speakerBtn'),
+    speakerBtnIcon: $('speakerBtnIcon'),
+    speakerBtnLabel: $('speakerBtnLabel'),
+    captionsToggleBtn: $('captionsToggleBtn'),
     callChat: $('callChat'),
     callStatus: $('callStatus'),
     micBtn: $('micBtn'),
+    micBtnIcon: $('micBtnIcon'),
     micBtnLabel: $('micBtnLabel'),
+    micBtnHint: $('micBtnHint'),
     endCallBtn: $('endCallBtn'),
     callTextForm: $('callTextForm'),
     callTextInput: $('callTextInput'),
     callSendBtn: $('callSendBtn'),
+    endedDuration: $('endedDuration'),
     endedSub: $('endedSub'),
     endedTranscript: $('endedTranscript'),
     closeCallBtn: $('closeCallBtn'),
@@ -295,7 +315,7 @@
     try {
       state.health = await api('/api/health');
       state.demoEnabled = !!state.health.demo_enabled;
-      state.twilioConfigured = !!state.health.twilio_configured;
+      state.pstnEnabled = !!state.health.pstn_enabled;
     } catch (_err) {
       state.demoEnabled = true;
     }
@@ -303,24 +323,25 @@
     applyCallModeCopy();
   }
 
-  // Copy in the "Santa's Call" tab follows the active call mode: a real phone
-  // call when Twilio is configured, otherwise the in-browser call simulator.
+  // Copy in the "Santa's Call" tab follows the active call mode. The free
+  // in-app voice call is always the default; real Twilio phone calls only
+  // appear when the server explicitly turns them on (ENABLE_TWILIO_PSTN=true).
   function applyCallModeCopy() {
-    const real = state.twilioConfigured;
+    const real = state.pstnEnabled;
     if (el.callLead) {
       el.callLead.textContent = real
         ? 'When Santa calls, your phone rings! Answer and talk with Santa in real time about your letter.'
-        : 'When Santa calls, the phone rings right here! Answer and chat with Santa in real time about your letter.';
+        : 'When Santa calls, the phone rings right here in the app—free! Answer, talk with Santa, and follow along with live captions.';
     }
     if (el.callTipsPhone) el.callTipsPhone.hidden = !real;
     if (el.callTipsBrowser) el.callTipsBrowser.hidden = real;
   }
 
-  // Real phone calls (Twilio) are the primary experience. The in-browser
-  // simulator is used only when Twilio is not configured, or as a fallback
-  // when a real call could not be placed.
+  // The free in-app voice call is the default experience. A real phone (PSTN)
+  // call is only expected when the server explicitly enabled it, and falls
+  // back to the in-app call if dialling failed.
   function usesRealPhoneCall(letter) {
-    return state.twilioConfigured && !(letter && letter.call_error);
+    return state.pstnEnabled && !(letter && letter.call_error);
   }
 
   // -------------------------------- snow ---------------------------------
@@ -485,7 +506,7 @@
     if (realCallNow) {
       el.successTitle.textContent = 'Santa is calling your real phone now!';
       el.successMessage.textContent = 'Pick up your phone and talk with Santa! Follow your call status in Santa\'s Call.';
-    } else if (!isLetter && deliveredNow && state.twilioConfigured && letter.call_error) {
+    } else if (!isLetter && deliveredNow && state.pstnEnabled && letter.call_error) {
       el.successTitle.textContent = "Santa's call couldn't connect";
       el.successMessage.textContent = letter.call_error;
     } else {
@@ -498,7 +519,9 @@
     el.successDetails.replaceChildren();
     el.successDetails.append(
       detailRow('Child', `${letter.child_name}${letter.age ? ` (age ${letter.age})` : ''}`),
-      detailRow('Reply type', isLetter ? '💌 Handwritten letter reply' : '📞 Phone call from Santa')
+      detailRow('Reply type', isLetter
+        ? '💌 Handwritten letter reply'
+        : (state.pstnEnabled ? '📞 Phone call from Santa' : '📞 Free in-app voice call from Santa'))
     );
     if (deliveredNow && letter.demo) {
       el.successDetails.append(detailRow('Delivery', 'Instantly (demo mode)'));
@@ -526,7 +549,7 @@
       }
       el.successActions.append(h('button', { type: 'button', class: 'btn btn-ghost', onclick: writeAnother }, '✍️ Write Another Letter'));
     } else {
-      if (deliveredNow && state.twilioConfigured) {
+      if (deliveredNow && state.pstnEnabled) {
         el.successActions.append(
           h('button', {
             type: 'button', class: 'btn btn-primary',
@@ -584,8 +607,8 @@
     }
     if (letter.status === 'scheduled') return '⏳ Call scheduled';
     if (letter.status === 'delivered') {
-      if (state.twilioConfigured && !letter.call_error) return '📞 Calling your phone';
-      if (state.twilioConfigured && letter.call_error) return '⚠️ Call not connected';
+      if (state.pstnEnabled && !letter.call_error) return '📞 Calling your phone';
+      if (state.pstnEnabled && letter.call_error) return '⚠️ Call not connected';
       return '📞 Ringing now';
     }
     return '✅ Call completed';
@@ -602,7 +625,7 @@
         } else if (usesRealPhoneCall(letter)) {
           toast(`📞 Santa is calling ${letter.child_name}'s phone right now! Pick up the phone!`, 'info');
         } else {
-          toast(`📞 Santa is calling ${letter.child_name} right now! Answer in Santa's Call.`, 'info');
+          toast(`📞 Santa is calling ${letter.child_name} right now—free, right here in the app! Answer in Santa's Call.`, 'info');
         }
       }
     }
@@ -672,16 +695,16 @@
     } else if (!isLetter && letter.status === 'scheduled') {
       card.append(h('p', {
         class: 'letter-item-status',
-        text: state.twilioConfigured
+        text: state.pstnEnabled
           ? '⏳ Scheduled — Santa will call your phone within 1 hour.'
-          : '⏳ Scheduled — Santa will call you right here in your browser within 1 hour.',
+          : '⏳ Scheduled — Santa will call you right here in the app within 1 hour (free!).',
       }));
       card.append(buildCountdownBox(letter, 'call'));
       if (state.demoEnabled) {
         actions.append(h('button', {
           type: 'button', class: 'btn btn-primary btn-sm',
           onclick: () => deliverNow(letter, phone),
-        }, state.twilioConfigured ? '⚡ Call now (demo)' : '⚡ Ring now (demo)'));
+        }, state.pstnEnabled ? '⚡ Call now (demo)' : '⚡ Ring now (demo)'));
       }
     } else if (!isLetter && letter.status === 'delivered' && usesRealPhoneCall(letter)) {
       card.append(h('p', {
@@ -697,14 +720,14 @@
       card.append(h('p', {
         class: 'letter-item-status',
         text: failed
-          ? "📞 Santa tried to call your phone, but the call couldn't connect. You can still answer right here in your browser."
-          : '📞 Santa is calling you right now! Answer right here in your browser.',
+          ? "📞 Santa tried to call your phone, but the call couldn't connect. You can still answer right here in the app."
+          : '📞 Santa is calling you right now—free! Answer right here in the app.',
       }));
       if (letter.call_error) card.append(h('p', { class: 'call-error-note', text: letter.call_error }));
       actions.append(h('button', {
         type: 'button', class: 'btn btn-primary',
         onclick: () => answerFromCard(letter, phone),
-      }, failed ? '📞 Answer in browser instead' : '📞 Answer Now'));
+      }, failed ? '📞 Answer in app instead' : '📞 Answer Now'));
     } else if (!isLetter && letter.status === 'completed') {
       card.append(h('p', { class: 'letter-item-status', text: '✅ Call completed — you talked with Santa! 🎄' }));
       actions.append(h('button', {
@@ -769,7 +792,7 @@
       state.mailbox = data;
       state.mailboxPhone = phone;
       state.demoEnabled = !!data.demo_enabled;
-      if (typeof data.twilio_configured === 'boolean') state.twilioConfigured = data.twilio_configured;
+      if (typeof data.pstn_enabled === 'boolean') state.pstnEnabled = data.pstn_enabled;
       el.demoToggleWrap.hidden = !state.demoEnabled;
       applyCallModeCopy();
       savePhone(phone);
@@ -801,7 +824,7 @@
     if (state.mailboxPoll) clearInterval(state.mailboxPoll);
     state.mailboxPoll = null;
     const hasScheduled = !!(state.mailbox && state.mailbox.letters.some((l) => (
-      l.status === 'scheduled' || (state.twilioConfigured && l.delivery_type === 'call' && l.status === 'delivered')
+      l.status === 'scheduled' || (state.pstnEnabled && l.delivery_type === 'call' && l.status === 'delivered')
     )));
     if (!hasScheduled) return;
     state.mailboxPoll = setInterval(() => {
@@ -833,7 +856,7 @@
       state.callLetters = nextLetters;
       state.callUsedToday = data.call_used_today;
       state.demoEnabled = !!data.demo_enabled;
-      if (typeof data.twilio_configured === 'boolean') state.twilioConfigured = data.twilio_configured;
+      if (typeof data.pstn_enabled === 'boolean') state.pstnEnabled = data.pstn_enabled;
       el.demoToggleWrap.hidden = !state.demoEnabled;
       applyCallModeCopy();
       savePhone(phone);
@@ -841,7 +864,7 @@
       renderCallList();
       scheduleCallPoll();
 
-      if (state.currentTab === 'call' && state.call.phase === 'idle' && !state.twilioConfigured) {
+      if (state.currentTab === 'call' && state.call.phase === 'idle' && !state.pstnEnabled) {
         const ringing = nextLetters.find((l) => l.status === 'delivered');
         if (ringing && !state.autoRung.has(ringing.id)) {
           state.autoRung.add(ringing.id);
@@ -874,7 +897,7 @@
     if (state.callPoll) clearInterval(state.callPoll);
     state.callPoll = null;
     const hasScheduled = state.callLetters.some((l) => (
-      l.status === 'scheduled' || (state.twilioConfigured && l.status === 'delivered')
+      l.status === 'scheduled' || (state.pstnEnabled && l.status === 'delivered')
     ));
     if (!hasScheduled) return;
     state.callPoll = setInterval(() => {
@@ -1020,7 +1043,7 @@
     el.callChat.scrollTop = el.callChat.scrollHeight;
   }
 
-  // ------------------------------ ringtone --------------------------------
+  // ------------------------- audio unlock & ringtone ----------------------
 
   function ensureAudioCtx() {
     const Ctx = window.AudioContext || window.webkitAudioContext;
@@ -1029,40 +1052,81 @@
       try { state.call.ringCtx = new Ctx(); } catch (_err) { return null; }
     }
     if (state.call.ringCtx.state === 'suspended') {
-      state.call.ringCtx.resume().catch(() => {});
+      try { state.call.ringCtx.resume().catch(() => {}); } catch (_err) { /* ignore */ }
     }
     return state.call.ringCtx;
   }
 
+  // iOS Safari only unlocks audio inside a user gesture: resume the
+  // AudioContext and air one silent utterance so Santa's voice can play later.
+  function primeSpeech() {
+    if (state.call.primed || !('speechSynthesis' in window)) return;
+    try {
+      const warmup = new SpeechSynthesisUtterance(' ');
+      warmup.volume = 0;
+      warmup.rate = 1;
+      warmup.pitch = 1;
+      window.speechSynthesis.speak(warmup);
+      state.call.primed = true;
+      refreshVoices();
+    } catch (_err) { /* ignore */ }
+  }
+
+  function unlockAudio() {
+    const ctx = ensureAudioCtx();
+    if (ctx && ctx.state === 'suspended') {
+      try { ctx.resume(); } catch (_err) { /* ignore */ }
+    }
+    primeSpeech();
+  }
+
+  function playChime(ctx, when, freq, duration, peak) {
+    try {
+      const osc = ctx.createOscillator();
+      const overtone = ctx.createOscillator();
+      const gain = ctx.createGain();
+      const overtoneGain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.value = freq;
+      overtone.type = 'triangle';
+      overtone.frequency.value = freq * 2;
+      overtoneGain.gain.value = 0.16;
+      gain.gain.setValueAtTime(0.0001, when);
+      gain.gain.exponentialRampToValueAtTime(peak, when + 0.03);
+      gain.gain.exponentialRampToValueAtTime(0.0001, when + duration);
+      osc.connect(gain);
+      overtone.connect(overtoneGain).connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(when);
+      overtone.start(when);
+      osc.stop(when + duration + 0.04);
+      overtone.stop(when + duration + 0.04);
+    } catch (_err) { /* ignore audio errors */ }
+  }
+
+  // A gentle bell-like "Santa is calling" jingle (G-E-G-C, then a soft echo).
   function playRingBurst() {
     const ctx = ensureAudioCtx();
-    if (!ctx || state.call.muted) return;
-    const t0 = ctx.currentTime;
+    if (!ctx || !state.call.speakerOn) return;
+    if (ctx.state === 'suspended') return; // will ring once audio is unlocked
+    const t0 = ctx.currentTime + 0.02;
     const notes = [
-      [880, 0, 0.22],
-      [1174.66, 0.28, 0.22],
-      [880, 0.56, 0.22],
-      [1174.66, 0.84, 0.3],
+      [783.99, 0.00, 0.24],   // G5
+      [659.25, 0.20, 0.24],   // E5
+      [783.99, 0.40, 0.24],   // G5
+      [1046.50, 0.60, 0.42],  // C6
+      [783.99, 1.04, 0.20],   // G5
+      [659.25, 1.24, 0.20],   // E5
+      [1046.50, 1.44, 0.52],  // C6
     ];
     for (const [freq, offset, duration] of notes) {
-      try {
-        const osc = ctx.createOscillator();
-        const gain = ctx.createGain();
-        osc.type = 'sine';
-        osc.frequency.value = freq;
-        gain.gain.setValueAtTime(0.0001, t0 + offset);
-        gain.gain.exponentialRampToValueAtTime(0.12, t0 + offset + 0.02);
-        gain.gain.exponentialRampToValueAtTime(0.0001, t0 + offset + duration);
-        osc.connect(gain).connect(ctx.destination);
-        osc.start(t0 + offset);
-        osc.stop(t0 + offset + duration + 0.02);
-      } catch (_err) { /* ignore audio errors */ }
+      playChime(ctx, t0 + offset, freq, duration, 0.085);
     }
   }
 
   function vibrateRing() {
     if (navigator.vibrate) {
-      try { navigator.vibrate([300, 200, 300, 600]); } catch (_err) { /* ignore */ }
+      try { navigator.vibrate([280, 180, 280, 600]); } catch (_err) { /* ignore */ }
     }
   }
 
@@ -1073,7 +1137,7 @@
     state.call.ringHandle = setInterval(() => {
       playRingBurst();
       vibrateRing();
-    }, 2200);
+    }, 2400);
   }
 
   function stopRingtone() {
@@ -1093,42 +1157,150 @@
     try { state.call.voices = window.speechSynthesis.getVoices() || []; } catch (_err) { state.call.voices = []; }
   }
 
+  // Pick the warmest, deepest English voice available for Santa. en-GB /
+  // en-US male voices (Daniel, Arthur, Alex, Guy…) sound most like a jolly
+  // grandpa; offline voices are preferred because they are the most reliable
+  // on iPhone Safari.
   function pickSantaVoice() {
     let voices = state.call.voices || [];
     if (!voices.length && 'speechSynthesis' in window) {
       try { voices = window.speechSynthesis.getVoices() || []; } catch (_err) { voices = []; }
     }
     const english = voices.filter((v) => /^en[-_]/i.test(v.lang || ''));
-    const preferred = ['Google US English', 'Samantha', 'Microsoft Aria', 'Microsoft Guy', 'Daniel', 'Alex'];
-    for (const name of preferred) {
-      const found = english.find((v) => (v.name || '').includes(name));
-      if (found) return found;
-    }
-    return english.find((v) => /en-US/i.test(v.lang || '')) || english[0] || null;
+    if (!english.length) return null;
+    const score = (v) => {
+      const name = v.name || '';
+      let s = 0;
+      if (/daniel|arthur|oliver|thomas|alex|fred|aaron|gordon|google uk english male/i.test(name)) s += 50;
+      if (/microsoft (guy|ryan|davis|brian|christopher|eric|roger|steffan)/i.test(name)) s += 45;
+      if (/male/i.test(name) && !/female/i.test(name)) s += 20;
+      if (/en[-_](GB|AU|IE)/i.test(v.lang || '')) s += 12;
+      else if (/en[-_](US|CA)/i.test(v.lang || '')) s += 10;
+      if (/samantha|karen|moira|tessa|victoria|aria|jenny|zira|female|google us english/i.test(name)) s -= 30;
+      if (v.localService) s += 6;
+      if (/premium|enhanced|natural|neural/i.test(name)) s += 8;
+      return s;
+    };
+    return english.slice().sort((a, b) => score(b) - score(a))[0] || null;
   }
+
+  // Text as Santa should say it: no emojis or stage directions, gentle pauses.
+  function forSpeech(text) {
+    return String(text || '')
+      .replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE0F}\u{200D}]/gu, '')
+      .replace(/[*_`#]/g, '')
+      .replace(/\s*[—–]\s*/g, ', ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  // --------------------------- live captions ------------------------------
+
+  function setLiveCaptionLabel(text) {
+    if (el.liveCaptionTag) el.liveCaptionTag.textContent = text;
+  }
+
+  function hideLiveCaption() {
+    if (state.call.captionTimer) {
+      clearInterval(state.call.captionTimer);
+      state.call.captionTimer = null;
+    }
+    state.call.captionFull = [];
+    if (!el.liveCaption) return;
+    el.liveCaption.hidden = true;
+    if (el.liveCaptionText) el.liveCaptionText.textContent = '';
+  }
+
+  function showLiveCaption(text, who) {
+    if (!el.liveCaption || !state.call.captionsOn) return;
+    const value = String(text || '').trim();
+    if (!value) { hideLiveCaption(); return; }
+    if (state.call.captionTimer) {
+      clearInterval(state.call.captionTimer);
+      state.call.captionTimer = null;
+    }
+    state.call.captionFull = [];
+    el.liveCaption.hidden = false;
+    el.liveCaption.classList.toggle('is-child', who === 'child');
+    setLiveCaptionLabel(who === 'child' ? 'You said' : 'Santa said');
+    if (el.liveCaptionText) el.liveCaptionText.textContent = value;
+  }
+
+  // Type Santa's line out word by word while he speaks, like live subtitles.
+  function startLiveCaption(text, who) {
+    if (!el.liveCaption || !state.call.captionsOn) return;
+    hideLiveCaption();
+    const words = String(text || '').trim().split(/\s+/).filter(Boolean);
+    if (!words.length) return;
+    state.call.captionFull = words;
+    el.liveCaption.hidden = false;
+    el.liveCaption.classList.toggle('is-child', who === 'child');
+    setLiveCaptionLabel(who === 'child' ? 'You said' : 'Live Caption');
+    let i = 0;
+    if (el.liveCaptionText) el.liveCaptionText.textContent = '';
+    state.call.captionTimer = setInterval(() => {
+      i += 1;
+      if (el.liveCaptionText) el.liveCaptionText.textContent = words.slice(0, i).join(' ');
+      if (i >= words.length) {
+        clearInterval(state.call.captionTimer);
+        state.call.captionTimer = null;
+      }
+    }, 150);
+  }
+
+  function finishLiveCaption() {
+    const words = state.call.captionFull;
+    if (state.call.captionTimer) {
+      clearInterval(state.call.captionTimer);
+      state.call.captionTimer = null;
+    }
+    if (!words || !words.length || !el.liveCaptionText) return;
+    el.liveCaptionText.textContent = words.join(' ');
+    setLiveCaptionLabel(el.liveCaption && el.liveCaption.classList.contains('is-child') ? 'You said' : 'Santa said');
+  }
+
+  // ------------------------------ Santa voice -----------------------------
 
   function cancelSpeech() {
     state.call.speaking = false;
+    finishLiveCaption();
     if ('speechSynthesis' in window) {
       try { window.speechSynthesis.cancel(); } catch (_err) { /* ignore */ }
     }
+    const finish = state.call.speakFinish;
+    state.call.speakFinish = null;
+    if (finish) finish();
   }
 
   function speakSanta(text) {
     return new Promise((resolve) => {
-      if (!('speechSynthesis' in window) || state.call.muted || !text) {
+      const plain = forSpeech(text);
+      if (!plain) {
         updateCallStatus();
         resolve();
+        scheduleAutoListen();
+        return;
+      }
+      if (!('speechSynthesis' in window) || !state.call.speakerOn) {
+        // No voice available (or Speaker is off): captions still tell the story.
+        showLiveCaption(plain, 'santa');
+        updateCallStatus();
+        resolve();
+        scheduleAutoListen();
         return;
       }
       try { window.speechSynthesis.cancel(); } catch (_err) { /* ignore */ }
-      const utterance = new SpeechSynthesisUtterance(text);
+      refreshVoices();
+      const utterance = new SpeechSynthesisUtterance(plain);
       utterance.lang = 'en-US';
-      utterance.pitch = 0.55; // a jolly grandpa Santa voice
-      utterance.rate = 0.95;
+      utterance.pitch = 0.62; // a jolly grandpa Santa voice
+      utterance.rate = 0.92;  // a touch slower for young listeners
       utterance.volume = 1;
       const voice = pickSantaVoice();
-      if (voice) utterance.voice = voice;
+      if (voice) {
+        utterance.voice = voice;
+        utterance.lang = voice.lang || 'en-US';
+      }
 
       let done = false;
       let safetyTimer = null;
@@ -1136,31 +1308,43 @@
         if (done) return;
         done = true;
         if (safetyTimer) clearTimeout(safetyTimer);
+        if (state.call.speakFinish === finish) state.call.speakFinish = null;
         state.call.speaking = false;
+        finishLiveCaption();
         updateCallStatus();
         resolve();
-        if (state.call.autoListen && state.call.phase === 'talking' && !state.call.sending) {
-          setTimeout(() => {
-            if (state.call.autoListen && state.call.phase === 'talking' && !state.call.sending && !state.call.speaking) {
-              startListening();
-            }
-          }, 400);
-        }
+        scheduleAutoListen();
       };
       utterance.onend = finish;
       utterance.onerror = finish;
 
       state.call.speaking = true;
+      state.call.speakFinish = finish;
       updateCallStatus();
+      startLiveCaption(plain, 'santa');
       try {
         window.speechSynthesis.speak(utterance);
       } catch (_err) {
         finish();
         return;
       }
-      safetyTimer = setTimeout(finish, Math.min(45000, Math.max(7000, text.length * 95)));
+      safetyTimer = setTimeout(finish, Math.min(60000, Math.max(8000, plain.length * 95)));
     });
   }
+
+  function scheduleAutoListen() {
+    if (!state.call.autoListen || state.call.phase !== 'talking') return;
+    if (state.call.sending || state.call.speaking || state.call.micMuted) return;
+    setTimeout(() => {
+      if (state.call.autoListen && state.call.phase === 'talking' && !state.call.sending
+        && !state.call.speaking && !state.call.micMuted && !state.call.listening) {
+        state.call.listenRetries = 0;
+        startListening({ auto: true });
+      }
+    }, 420);
+  }
+
+  // ------------------------------- speech recognition ----------------------
 
   function createRecognition(SpeechRecognitionCtor) {
     const rec = new SpeechRecognitionCtor();
@@ -1182,17 +1366,26 @@
         if (result.isFinal) finalText += result[0].transcript;
         else interim += result[0].transcript;
       }
-      if (interim) el.callStatus.textContent = `“${interim.trim()}”`;
+      if (interim.trim()) showLiveCaption(interim.trim(), 'child');
       if (finalText.trim()) state.call.pendingFinal = finalText.trim();
     };
     rec.onerror = (event) => {
       state.call.listening = false;
-      state.call.autoListen = false;
       updateMicUi();
-      if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
-        toast('Microphone permission was blocked. You can type your replies to Santa below instead!', 'error');
-      } else if (event.error === 'network') {
+      const code = event.error || '';
+      if (code === 'not-allowed' || code === 'service-not-allowed') {
+        state.call.autoListen = false;
+        toast('Microphone access is blocked. No problem—you can type what you want to say to Santa below!', 'error');
+      } else if (code === 'network') {
+        state.call.autoListen = false;
         toast('Voice recognition needs an internet connection. You can type your reply to Santa instead!', 'error');
+      } else if (code === 'audio-capture') {
+        state.call.autoListen = false;
+        toast('No microphone was found. You can type your reply to Santa instead!', 'error');
+      } else if (code === 'no-speech' || code === 'aborted') {
+        // stay quiet — onend decides what happens next
+      } else {
+        toast('Voice input had a hiccup. Tap to speak again, or type below.', 'info');
       }
       updateCallStatus();
     };
@@ -1202,9 +1395,22 @@
       const text = state.call.pendingFinal;
       state.call.pendingFinal = '';
       if (text && state.call.phase === 'talking' && !state.call.sending && !state.call.speaking) {
+        state.call.listenRetries = 0;
         sendChildMessage(text);
-      } else {
-        updateCallStatus();
+        return;
+      }
+      updateCallStatus();
+      // Hands-free: after a quiet pause, try listening once more before
+      // asking the child to tap the mic button.
+      if (state.call.phase === 'talking' && state.call.autoListen && !state.call.micMuted
+        && !state.call.sending && !state.call.speaking && state.call.listenRetries < 1) {
+        state.call.listenRetries += 1;
+        setTimeout(() => {
+          if (state.call.phase === 'talking' && state.call.autoListen && !state.call.micMuted
+            && !state.call.sending && !state.call.speaking && !state.call.listening) {
+            startListening({ auto: true });
+          }
+        }, 600);
       }
     };
     return rec;
@@ -1214,14 +1420,14 @@
     const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!SR) {
       state.call.sttSupported = false;
-      return;
-    }
-    state.call.sttSupported = true;
-    try {
-      state.call.recognition = createRecognition(SR);
-    } catch (_err) {
-      state.call.sttSupported = false;
-      state.call.recognition = null;
+    } else {
+      state.call.sttSupported = true;
+      try {
+        state.call.recognition = createRecognition(SR);
+      } catch (_err) {
+        state.call.sttSupported = false;
+        state.call.recognition = null;
+      }
     }
     if ('speechSynthesis' in window) {
       refreshVoices();
@@ -1230,16 +1436,15 @@
     updateMicUi();
   }
 
-  function startListening() {
-    if (state.call.phase !== 'talking' || state.call.sending || state.call.speaking) return;
-    if (!state.call.recognition) {
-      if (!state.call.sttSupported) {
-        toast('Voice input is not supported in this browser. No problem—type your message to Santa below!', 'info');
-        return;
-      }
+  function startListening({ auto = false } = {}) {
+    if (state.call.phase !== 'talking' || state.call.sending || state.call.speaking || state.call.micMuted) return;
+    if (!state.call.sttSupported || !state.call.recognition) {
+      if (el.callTextInput) el.callTextInput.focus();
+      toast('Voice input is not available in this browser. No problem—type your message to Santa below!', 'info');
       return;
     }
     if (state.call.listening) return;
+    if (!auto) state.call.listenRetries = 0;
     try {
       state.call.pendingFinal = '';
       state.call.autoListen = true;
@@ -1251,43 +1456,134 @@
 
   function stopListening() {
     state.call.autoListen = false;
-    state.call.pendingFinal = '';
+    const hasPending = !!state.call.pendingFinal;
     if (state.call.recognition) {
-      try { state.call.recognition.stop(); } catch (_err) { /* ignore */ }
+      try {
+        if (hasPending) state.call.recognition.stop();
+        else state.call.recognition.abort();
+      } catch (_err) { /* ignore */ }
     }
-    state.call.listening = false;
+    if (!hasPending) {
+      state.call.pendingFinal = '';
+      state.call.listening = false;
+    }
     updateMicUi();
+    updateCallStatus();
   }
 
   function toggleListening() {
+    if (state.call.phase !== 'talking' || state.call.sending) return;
+    if (state.call.micMuted) {
+      setMicMuted(false);
+      startListening({ auto: false });
+      return;
+    }
+    if (!state.call.sttSupported) {
+      if (el.callTextInput) el.callTextInput.focus();
+      toast('Voice input is not available in this browser. No problem—type your message to Santa below!', 'info');
+      return;
+    }
     if (state.call.listening) stopListening();
-    else startListening();
+    else startListening({ auto: false });
+  }
+
+  function setMicMuted(muted) {
+    state.call.micMuted = !!muted;
+    if (state.call.micMuted) {
+      state.call.autoListen = false;
+      state.call.pendingFinal = '';
+      if (state.call.recognition) {
+        try { state.call.recognition.abort(); } catch (_err) { /* ignore */ }
+      }
+      state.call.listening = false;
+    } else {
+      state.call.autoListen = true;
+      state.call.listenRetries = 0;
+    }
+    updateMicUi();
+    updateCallStatus();
+  }
+
+  function setSpeakerOn(on) {
+    state.call.speakerOn = !!on;
+    if (!state.call.speakerOn) {
+      cancelSpeech();
+    }
+    updateMicUi();
+    updateCallStatus();
+    if (state.call.speakerOn === false) scheduleAutoListen();
   }
 
   function updateMicUi() {
-    if (!el.micBtn) return;
-    el.micBtn.classList.toggle('is-listening', !!state.call.listening);
-    el.micBtn.setAttribute('aria-pressed', state.call.listening ? 'true' : 'false');
-    el.micBtnLabel.textContent = state.call.listening ? 'Listening… (tap to stop)' : 'Start Talking';
+    if (el.micBtn) {
+      const listening = !!state.call.listening;
+      const muted = !!state.call.micMuted;
+      el.micBtn.classList.toggle('is-listening', listening);
+      el.micBtn.setAttribute('aria-pressed', listening ? 'true' : 'false');
+      el.micBtn.disabled = !!state.call.sending;
+      if (el.micBtnIcon) el.micBtnIcon.textContent = listening ? '🎙️' : (muted ? '🔇' : '🎤');
+      if (!state.call.sttSupported) {
+        el.micBtnLabel.textContent = 'Type your reply below';
+        if (el.micBtnHint) el.micBtnHint.textContent = 'Voice input is not available in this browser';
+      } else if (muted) {
+        el.micBtnLabel.textContent = 'Microphone muted';
+        if (el.micBtnHint) el.micBtnHint.textContent = 'Tap Mute to turn the microphone back on';
+      } else if (listening) {
+        el.micBtnLabel.textContent = 'Listening… tap to stop';
+        if (el.micBtnHint) el.micBtnHint.textContent = 'Speak now — Santa is listening';
+      } else {
+        el.micBtnLabel.textContent = 'Tap to speak';
+        if (el.micBtnHint) el.micBtnHint.textContent = 'Santa will listen after he finishes talking';
+      }
+    }
+    if (el.muteBtn) {
+      const muted = !!state.call.micMuted;
+      el.muteBtn.classList.toggle('is-muted', muted);
+      el.muteBtn.setAttribute('aria-pressed', muted ? 'true' : 'false');
+      if (el.muteBtnIcon) el.muteBtnIcon.textContent = muted ? '🔇' : '🎤';
+      if (el.muteBtnLabel) el.muteBtnLabel.textContent = muted ? 'Unmute' : 'Mute';
+    }
+    if (el.speakerBtn) {
+      const on = !!state.call.speakerOn;
+      el.speakerBtn.classList.toggle('is-on', on);
+      el.speakerBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
+      if (el.speakerBtnIcon) el.speakerBtnIcon.textContent = on ? '🔊' : '🔇';
+      if (el.speakerBtnLabel) el.speakerBtnLabel.textContent = on ? 'Speaker' : 'Speaker off';
+    }
+    if (el.captionsToggleBtn) {
+      el.captionsToggleBtn.classList.toggle('is-on', !!state.call.captionsOn);
+      el.captionsToggleBtn.setAttribute('aria-pressed', state.call.captionsOn ? 'true' : 'false');
+    }
+    if (el.callCaptions) el.callCaptions.hidden = !state.call.captionsOn;
   }
 
   function updateCallStatus() {
     if (!el.callStatus) return;
-    el.callStatus.classList.remove('is-speaking', 'is-listening');
+    const talking = el.callTalking;
+    if (talking) talking.classList.remove('is-speaking', 'is-listening', 'is-thinking');
+    el.callStatus.classList.remove('is-speaking', 'is-listening', 'is-thinking');
     if (state.call.phase !== 'talking') {
       el.callStatus.textContent = '';
       return;
     }
     if (state.call.sending) {
-      el.callStatus.textContent = 'Santa is reading your message…';
+      el.callStatus.classList.add('is-thinking');
+      if (talking) talking.classList.add('is-thinking');
+      el.callStatus.textContent = 'Santa is thinking…';
     } else if (state.call.speaking) {
       el.callStatus.classList.add('is-speaking');
-      el.callStatus.textContent = 'Santa is talking…';
+      if (talking) talking.classList.add('is-speaking');
+      el.callStatus.textContent = state.call.speakerOn ? 'Santa is speaking…' : 'Santa is talking (speaker off)…';
     } else if (state.call.listening) {
       el.callStatus.classList.add('is-listening');
-      el.callStatus.textContent = 'Listening… speak now!';
+      if (talking) talking.classList.add('is-listening');
+      el.callStatus.textContent = 'Listening to you…';
+    } else if (state.call.micMuted) {
+      el.callStatus.textContent = 'Microphone is muted';
+    } else if (!state.call.sttSupported) {
+      el.callStatus.textContent = 'Type what you want to say to Santa below.';
     } else {
-      el.callStatus.textContent = 'Tap 🎤 Start Talking, or type your message below.';
+      el.callStatus.textContent = 'Tap to speak, or type below.';
     }
   }
 
@@ -1310,18 +1606,26 @@
     }, 500);
   }
 
+  function formatCallDuration(seconds) {
+    const m = Math.floor(seconds / 60);
+    const s = seconds % 60;
+    return m > 0 ? `${m} min ${String(s).padStart(2, '0')} sec` : `${s} sec`;
+  }
+
   function cleanupCallResources() {
+    state.call.autoListen = false;
     stopCallTimer();
     stopRingtone();
     cancelSpeech();
+    hideLiveCaption();
     if (state.call.recognition) {
       try { state.call.recognition.abort(); } catch (_err) { /* ignore */ }
     }
     state.call.listening = false;
     state.call.speaking = false;
     state.call.sending = false;
-    state.call.autoListen = false;
     state.call.pendingFinal = '';
+    state.call.listenRetries = 0;
     updateMicUi();
   }
 
@@ -1330,12 +1634,13 @@
     el.callSendBtn.disabled = busy;
     el.callTextInput.disabled = busy;
     el.micBtn.disabled = busy;
+    updateMicUi();
     updateCallStatus();
   }
 
   function startIncomingCall(letter, phone) {
     if (!letter || letter.status !== 'delivered') return;
-    // With Twilio configured, the real phone rings instead of the browser.
+    // With PSTN calling enabled, the real phone rings instead of the app.
     if (usesRealPhoneCall(letter)) return;
     if (state.call.phase === 'ringing' || state.call.phase === 'talking') return;
     cleanupCallResources();
@@ -1343,14 +1648,18 @@
     state.call.phone = phone || state.callPhone || state.phone;
     state.call.phase = 'ringing';
     state.call.messages = [];
-    state.call.muted = false;
-    el.muteBtn.textContent = '🔊';
-    el.incomingChild.textContent = `${letter.child_name}, Santa is calling for you!`;
+    state.call.speakerOn = true;
+    state.call.micMuted = false;
+    state.call.captionsOn = true;
+    state.call.autoListen = true;
+    state.call.listenRetries = 0;
+    el.incomingChild.textContent = `${letter.child_name}, Santa is calling you!`;
     el.callIncoming.hidden = false;
     el.callTalking.hidden = true;
     el.callEnded.hidden = true;
     el.callOverlay.hidden = false;
     document.body.classList.add('call-open');
+    updateMicUi();
     startRingtone();
     setTimeout(() => { try { el.answerCallBtn.focus(); } catch (_err) { /* ignore */ } }, 40);
   }
@@ -1359,18 +1668,23 @@
     const letter = state.call.letter;
     const phone = state.call.phone;
     if (!letter || state.call.phase !== 'ringing') return;
+    // Must run inside the tap/click gesture so iOS Safari unlocks audio.
+    unlockAudio();
     stopRingtone();
     try {
       const res = await api('/api/call/start', { method: 'POST', body: { letter_id: letter.id, phone } });
       state.call.letter = res.letter;
       state.call.messages = (res.messages || []).slice();
       state.call.phase = 'talking';
+      state.call.autoListen = true;
+      state.call.listenRetries = 0;
       el.callIncoming.hidden = true;
       el.callEnded.hidden = true;
       el.callTalking.hidden = false;
       el.callChat.replaceChildren();
       state.call.messages.forEach((message) => appendCallBubble(message.role, message.content, false));
       startCallTimer();
+      hideLiveCaption();
       setChatBusy(false);
       updateMicUi();
       updateCallStatus();
@@ -1379,6 +1693,8 @@
       const last = state.call.messages[state.call.messages.length - 1];
       if (res.new_greeting && last && last.role === 'santa') {
         await speakSanta(last.content);
+      } else {
+        scheduleAutoListen();
       }
       updateCallStatus();
     } catch (err) {
@@ -1394,9 +1710,11 @@
   async function sendChildMessage(text) {
     const message = String(text || '').trim();
     if (!message || state.call.sending || state.call.phase !== 'talking') return;
+    state.call.autoListen = true;
     setChatBusy(true);
     appendCallBubble('child', message, true);
     state.call.messages.push({ role: 'child', content: message });
+    showLiveCaption(message, 'child');
 
     try {
       const res = await api('/api/call/chat', {
@@ -1406,9 +1724,11 @@
       state.call.messages.push({ role: 'santa', content: res.reply });
       appendCallBubble('santa', res.reply, true);
       state.call.letter = res.letter;
+      const isFinal = !!(res.end_call || res.status === 'completed');
+      if (isFinal) state.call.autoListen = false;
       setChatBusy(false);
       await speakSanta(res.reply);
-      if (res.end_call || res.status === 'completed') {
+      if (isFinal) {
         showCallEnded('Santa waved goodbye. Merry Christmas! 🎄');
         return;
       }
@@ -1427,6 +1747,7 @@
   async function endCall() {
     if (state.call.phase !== 'talking') return;
     if (state.call.sending) return;
+    state.call.autoListen = false;
     cleanupCallResources();
     const letter = state.call.letter;
     const phone = state.call.phone;
@@ -1441,12 +1762,22 @@
   }
 
   function showCallEnded(subtitle) {
+    state.call.autoListen = false;
     cleanupCallResources();
+    const seconds = state.call.startedAt ? Math.max(0, Math.floor((Date.now() - state.call.startedAt) / 1000)) : 0;
     state.call.phase = 'ended';
     el.callIncoming.hidden = true;
     el.callTalking.hidden = true;
     el.callEnded.hidden = false;
     el.endedSub.textContent = subtitle || 'Thank you for talking with Santa!';
+    if (el.endedDuration) {
+      if (seconds >= 1) {
+        el.endedDuration.hidden = false;
+        el.endedDuration.textContent = `Call duration · ${formatCallDuration(seconds)}`;
+      } else {
+        el.endedDuration.hidden = true;
+      }
+    }
     el.endedTranscript.replaceChildren();
     for (const message of state.call.messages) {
       el.endedTranscript.append(buildBubble(message.role, message.content));
@@ -1458,6 +1789,7 @@
 
   function declineCall() {
     stopRingtone();
+    cancelSpeech();
     state.call.phase = 'idle';
     el.callOverlay.hidden = true;
     document.body.classList.remove('call-open');
@@ -1470,6 +1802,7 @@
     state.call.phase = 'idle';
     el.callOverlay.hidden = true;
     document.body.classList.remove('call-open');
+    hideLiveCaption();
     const phone = state.call.phone || state.callPhone;
     state.call.phone = '';
     if (phone) {
@@ -1543,11 +1876,16 @@
     el.closeCallBtn.addEventListener('click', closeCallOverlay);
     el.micBtn.addEventListener('click', toggleListening);
     el.muteBtn.addEventListener('click', () => {
-      state.call.muted = !state.call.muted;
-      el.muteBtn.textContent = state.call.muted ? '🔇' : '🔊';
-      el.muteBtn.setAttribute('aria-label', state.call.muted ? "Unmute Santa's voice" : "Mute Santa's voice");
-      el.muteBtn.title = state.call.muted ? "Unmute Santa's voice" : "Mute Santa's voice";
-      if (state.call.muted) cancelSpeech();
+      const next = !state.call.micMuted;
+      setMicMuted(next);
+      if (!next) scheduleAutoListen();
+    });
+    el.speakerBtn.addEventListener('click', () => setSpeakerOn(!state.call.speakerOn));
+    el.captionsToggleBtn.addEventListener('click', () => {
+      state.call.captionsOn = !state.call.captionsOn;
+      if (!state.call.captionsOn) hideLiveCaption();
+      updateMicUi();
+      if (state.call.captionsOn) scrollCallChat();
     });
     el.callTextForm.addEventListener('submit', (e) => {
       e.preventDefault();
@@ -1556,6 +1894,12 @@
       el.callTextInput.value = '';
       sendChildMessage(text);
     });
+
+    // Browsers (especially iOS Safari) only unlock audio inside a user
+    // gesture, so warm up Web Audio + speech synthesis on the first tap.
+    document.addEventListener('pointerdown', unlockAudio, { passive: true });
+    document.addEventListener('touchstart', unlockAudio, { passive: true });
+    document.addEventListener('keydown', unlockAudio);
   }
 
   // --------------------------------- init ---------------------------------
@@ -1577,6 +1921,11 @@
 
     setInterval(tickCountdowns, 1000);
     tickCountdowns();
+
+    if ('speechSynthesis' in window) {
+      setTimeout(refreshVoices, 300);
+      setTimeout(refreshVoices, 1200);
+    }
 
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState !== 'visible') return;

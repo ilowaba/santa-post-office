@@ -120,6 +120,36 @@ class SantaAppTestCase(unittest.TestCase):
         self.assertIn("/static/app.js", html)
         self.assertIn("/static/style.css", html)
         self.assertIn("lang=\"en\"", html)
+        # In-app free voice call UI markers (phone-style call screens).
+        for marker in (
+            "North Pole · Free Voice Call",
+            "Answer",
+            "Decline",
+            "Live Captions",
+            "Live Caption",
+            "Tap to speak",
+            "Mute",
+            "Speaker",
+            "End Call",
+            "id=\"callTimer\"",
+        ):
+            self.assertIn(marker, html, marker)
+        # The daily-limit notice wraps its copy in ONE flex child so mobile
+        # browsers do not break the sentence into narrow side-by-side columns.
+        self.assertIn('<span class="limit-notice-text">', html)
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "static", "app.js"), encoding="utf-8") as fh:
+            js = fh.read()
+        for marker in (
+            "Santa is speaking",
+            "Listening to you",
+            "SpeechRecognition",
+            "webkitSpeechRecognition",
+            "AudioContext",
+            "resume()",
+            "speechSynthesis",
+            "Live Caption",
+        ):
+            self.assertIn(marker, js, marker)
 
     def test_database_init_uses_delete_journal_mode_by_default(self):
         with self.db.reader() as conn:
@@ -136,6 +166,9 @@ class SantaAppTestCase(unittest.TestCase):
         self.assertTrue(data["demo_enabled"])
         self.assertFalse(data["openai_enabled"])
         self.assertFalse(data["twilio_configured"])
+        self.assertFalse(data["pstn_enabled"])
+        self.assertEqual(data["call_mode"], "in_app")
+        self.assertTrue(data["in_app_call_free"])
         self.assertEqual(data["max_letter_length"], 1000)
 
     def test_unknown_api_route_returns_json_404(self):
@@ -674,7 +707,7 @@ class SantaAppTestCase(unittest.TestCase):
         self.assertIn("no-answer", row["call_error"])
 
         view = self.client.get("/api/mailbox", query_string={"phone": "555-010-6666"}).get_json()["letters"][0]
-        self.assertIn("browser", view["call_error"])
+        self.assertIn("in the app", view["call_error"])
         self.assertNotIn("no-answer", view["call_error"])
 
     def test_twilio_voice_get_method_also_works(self):
@@ -686,9 +719,9 @@ class SantaAppTestCase(unittest.TestCase):
 
     # -- Twilio outbound call placement (mocked) -----------------------------
 
-    @mock.patch("voice_call.twilio_configured", return_value=True)
+    @mock.patch("voice_call.pstn_enabled", return_value=True)
     @mock.patch("voice_call.place_call")
-    def test_demo_call_places_twilio_call_when_configured(self, mock_place, _mock_configured):
+    def test_demo_call_places_twilio_call_when_configured(self, mock_place, _mock_pstn):
         mock_place.return_value = {"ok": True, "sid": "CA_TEST_123", "error": None}
         res = self.post_letter(delivery_type="call", demo=True)
         self.assertEqual(res.status_code, 201)
@@ -700,24 +733,24 @@ class SantaAppTestCase(unittest.TestCase):
         self.assertEqual(row["call_sid"], "CA_TEST_123")
         self.assertIsNone(row["call_error"])
 
-    @mock.patch("voice_call.twilio_configured", return_value=True)
+    @mock.patch("voice_call.pstn_enabled", return_value=True)
     @mock.patch(
         "voice_call.place_call",
         return_value={"ok": False, "sid": None, "error": "Twilio error 21211: bad number"},
     )
-    def test_twilio_failure_keeps_browser_call_available(self, _mock_place, _mock_configured):
+    def test_twilio_failure_keeps_browser_call_available(self, _mock_place, _mock_pstn):
         res = self.post_letter(delivery_type="call", demo=True)
         self.assertEqual(res.status_code, 201)
         letter = res.get_json()["letter"]
         self.assertEqual(letter["status"], "delivered")
         self.assertTrue(letter["call_ready"])
-        self.assertIn("browser", letter["call_error"])
+        self.assertIn("in the app", letter["call_error"])
         row = self.db.get_letter(letter["id"])
         self.assertIn("21211", row["call_error"])
 
-    @mock.patch("voice_call.twilio_configured", return_value=True)
+    @mock.patch("voice_call.pstn_enabled", return_value=True)
     @mock.patch("voice_call.place_call", return_value={"ok": True, "sid": "CA_DUE_1", "error": None})
-    def test_due_call_delivery_places_twilio_call_once(self, mock_place, _mock_configured):
+    def test_due_call_delivery_places_twilio_call_once(self, mock_place, _mock_pstn):
         call_letter = self.post_letter(delivery_type="call").get_json()["letter"]
         self.make_due(call_letter["id"], seconds_ago=1)
         delivered = process_due_letters(self.db)
@@ -755,6 +788,181 @@ class SantaAppTestCase(unittest.TestCase):
         limited = client.get("/api/mailbox", query_string={"phone": US_PHONE})
         self.assertEqual(limited.status_code, 429)
         self.assertEqual(limited.get_json()["error"], "RATE_LIMITED")
+
+
+class InAppCallModeTests(unittest.TestCase):
+    """The free in-app voice call is the default, even with TWILIO_* env vars."""
+
+    TWILIO_ENV = {
+        "TWILIO_ACCOUNT_SID": "AC" + "0" * 32,
+        "TWILIO_AUTH_TOKEN": "test-auth-token",
+        "TWILIO_PHONE_NUMBER": "+15551234567",
+    }
+
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.db_path = os.path.join(self.tmpdir.name, "inapp.db")
+        self.app = create_app({
+            "TESTING": True,
+            "DATABASE_PATH": self.db_path,
+            "DISABLE_SCHEDULER": True,
+            "DEMO_ENABLED": True,
+            "RATE_LIMIT_ENABLED": False,
+            "CALL_DELAY_MIN_MINUTES": 10,
+            "CALL_DELAY_MAX_MINUTES": 10,
+        })
+        self.client = self.app.test_client()
+        self.db: Database = self.app.extensions["db"]
+
+    def tearDown(self):
+        self.tmpdir.cleanup()
+
+    def _env_without_twilio(self, **extra):
+        env = {
+            k: v for k, v in os.environ.items()
+            if k not in (
+                "TWILIO_ACCOUNT_SID", "TWILIO_AUTH_TOKEN", "TWILIO_PHONE_NUMBER",
+                "ENABLE_TWILIO_PSTN",
+            )
+        }
+        env.update(extra)
+        return env
+
+    def _make_due(self, letter_id):
+        with self.db.writer() as conn:
+            conn.execute(
+                "UPDATE letters SET scheduled_at = ? WHERE id = ?",
+                (to_iso(utcnow() - timedelta(seconds=5)), letter_id),
+            )
+
+    def test_twilio_env_vars_alone_keep_in_app_call_mode(self):
+        # Render has TWILIO_* env vars set, but no ENABLE_TWILIO_PSTN=true.
+        with mock.patch.dict(os.environ, self.TWILIO_ENV), \
+                mock.patch("voice_call.place_call") as mock_place:
+            health = self.client.get("/api/health").get_json()
+            self.assertTrue(health["twilio_configured"])   # credentials exist…
+            self.assertFalse(health["pstn_enabled"])        # …but PSTN stays off
+            self.assertEqual(health["call_mode"], "in_app")
+            self.assertTrue(health["in_app_call_free"])
+
+            res = self.client.post("/api/letters", json=make_payload(delivery_type="call", demo=True))
+            self.assertEqual(res.status_code, 201, res.get_data(as_text=True))
+            body = res.get_json()
+            letter = body["letter"]
+            self.assertEqual(letter["status"], "delivered")
+            self.assertTrue(letter["call_ready"])
+            self.assertIsNone(letter["call_error"])
+            self.assertEqual(body["message"], "Your call request is ready! Answer Santa's call now—it's free, right here in the app.")
+            mock_place.assert_not_called()
+
+            mailbox = self.client.get("/api/mailbox", query_string={"phone": US_PHONE}).get_json()
+            self.assertEqual(mailbox["call_mode"], "in_app")
+            self.assertFalse(mailbox["pstn_enabled"])
+
+            # The in-app call itself works: greeting + live conversation.
+            start = self.client.post("/api/call/start", json={"letter_id": letter["id"], "phone": US_PHONE})
+            self.assertEqual(start.status_code, 200)
+            messages = start.get_json()["messages"]
+            self.assertEqual(messages[0]["role"], "santa")
+            self.assertIn("Emma", messages[0]["content"])
+            chat = self.client.post(
+                "/api/call/chat",
+                json={"letter_id": letter["id"], "phone": US_PHONE, "message": "Hello Santa!"},
+            )
+            self.assertEqual(chat.status_code, 200)
+            self.assertTrue(chat.get_json()["reply"])
+
+    def test_scheduled_call_message_says_in_app_by_default(self):
+        with mock.patch.dict(os.environ, self.TWILIO_ENV):
+            res = self.client.post("/api/letters", json=make_payload(delivery_type="call"))
+            self.assertEqual(res.status_code, 201)
+            self.assertIn("in the app", res.get_json()["message"])
+            self.assertNotIn("call your phone", res.get_json()["message"])
+
+    def test_due_call_with_twilio_env_does_not_dial_pstn(self):
+        with mock.patch.dict(os.environ, self.TWILIO_ENV), \
+                mock.patch("voice_call.place_call") as mock_place:
+            letter = self.client.post("/api/letters", json=make_payload(delivery_type="call")).get_json()["letter"]
+            self.assertEqual(letter["status"], "scheduled")
+            self._make_due(letter["id"])
+            delivered = process_due_letters(self.db)
+            self.assertEqual(len(delivered), 1)
+            self.assertEqual(delivered[0]["status"], "delivered")
+            view = letter_view(delivered[0])
+            self.assertTrue(view["call_ready"])
+            self.assertIsNone(view["call_error"])
+            mock_place.assert_not_called()
+            row = self.db.get_letter(letter["id"])
+            self.assertIsNone(row["call_sid"])
+
+    def test_pstn_only_activates_when_explicitly_enabled(self):
+        env = dict(self.TWILIO_ENV)
+        env["ENABLE_TWILIO_PSTN"] = "true"
+        with mock.patch.dict(os.environ, env), \
+                mock.patch("voice_call.place_call") as mock_place:
+            mock_place.return_value = {"ok": True, "sid": "CA_PSTN_1", "error": None}
+            health = self.client.get("/api/health").get_json()
+            self.assertTrue(health["pstn_enabled"])
+            self.assertEqual(health["call_mode"], "phone")
+
+            res = self.client.post("/api/letters", json=make_payload(delivery_type="call", demo=True))
+            self.assertEqual(res.status_code, 201)
+            mock_place.assert_called_once()
+            row = self.db.get_letter(res.get_json()["letter"]["id"])
+            self.assertEqual(row["call_sid"], "CA_PSTN_1")
+
+    def test_pstn_flag_without_twilio_credentials_stays_in_app(self):
+        with mock.patch.dict(os.environ, self._env_without_twilio(ENABLE_TWILIO_PSTN="true"), clear=True):
+            self.assertFalse(voice_call.pstn_enabled())
+            self.assertFalse(voice_call.twilio_configured())
+            health = self.client.get("/api/health").get_json()
+            self.assertFalse(health["pstn_enabled"])
+            self.assertEqual(health["call_mode"], "in_app")
+
+    def test_pstn_env_flag_parsing(self):
+        for flag in ("1", "true", "TRUE", "yes", "on"):
+            with mock.patch.dict(os.environ, self._env_without_twilio(**self.TWILIO_ENV, ENABLE_TWILIO_PSTN=flag), clear=True):
+                self.assertTrue(voice_call.pstn_enabled(), flag)
+                self.assertEqual(voice_call.call_mode(), "phone")
+        for flag in ("", "0", "false", "no", "off", "maybe"):
+            with mock.patch.dict(os.environ, self._env_without_twilio(**self.TWILIO_ENV, ENABLE_TWILIO_PSTN=flag), clear=True):
+                self.assertFalse(voice_call.pstn_enabled(), flag)
+                self.assertEqual(voice_call.call_mode(), "in_app")
+        # Missing flag entirely → in-app.
+        with mock.patch.dict(os.environ, self._env_without_twilio(**self.TWILIO_ENV), clear=True):
+            self.assertFalse(voice_call.pstn_enabled())
+
+    def test_in_app_demo_calls_are_unlimited_and_all_can_be_answered(self):
+        for i in range(4):
+            res = self.client.post(
+                "/api/letters",
+                json=make_payload(delivery_type="call", demo=True, child_name=f"Demo {i}"),
+            )
+            self.assertEqual(res.status_code, 201, res.get_data(as_text=True))
+            self.assertTrue(res.get_json()["demo_applied"])
+            letter = res.get_json()["letter"]
+            start = self.client.post("/api/call/start", json={"letter_id": letter["id"], "phone": US_PHONE})
+            self.assertEqual(start.status_code, 200)
+            self.assertIn(f"Demo {i}", start.get_json()["messages"][0]["content"])
+        mailbox = self.client.get("/api/mailbox", query_string={"phone": US_PHONE}).get_json()
+        self.assertEqual(len(mailbox["letters"]), 4)
+        self.assertFalse(mailbox["call_used_today"])
+
+    def test_in_app_normal_mode_keeps_one_call_per_day_limit(self):
+        first = self.client.post("/api/letters", json=make_payload(delivery_type="call"))
+        self.assertEqual(first.status_code, 201)
+        second = self.client.post(
+            "/api/letters", json=make_payload(delivery_type="call", child_name="Emma Again")
+        )
+        self.assertEqual(second.status_code, 429)
+        self.assertEqual(second.get_json()["error"], "DAILY_CALL_LIMIT")
+        self.assertIn("only 1 phone call per day", second.get_json()["message"])
+        # Demo-mode calls stay unlimited even while the real daily call is used.
+        for i in range(2):
+            demo = self.client.post(
+                "/api/letters", json=make_payload(delivery_type="call", demo=True, child_name=f"Demo {i}")
+            )
+            self.assertEqual(demo.status_code, 201)
 
 
 class VoiceCallPublicBaseUrlTests(unittest.TestCase):

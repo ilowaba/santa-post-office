@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Write a letter to Santa and get a handwritten reply in Santa's Mailbox within the hour—or receive a real phone call from Santa himself!">
+  <meta name="description" content="Write a letter to Santa and get a handwritten reply in Santa's Mailbox within the hour—or answer Santa's free in-app voice call and chat with him in real time!">
   <meta name="theme-color" content="#0b2f22">
   <title>Santa's Post Office 🎅 — Letters &amp; Calls from Santa</title>
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎅</text></svg>">
@@ -19,10 +19,10 @@
       <div class="hero-content">
         <p class="hero-kicker">★ North Pole Post Office ★</p>
         <h1 class="hero-title"><span class="hero-santa" aria-hidden="true">🎅</span> Santa's Post Office</h1>
-        <p class="hero-subtitle">Write a letter to Santa—and within the hour, a handwritten reply arrives in <strong>Santa's Mailbox</strong>. Or choose a phone call and chat with Santa in real time!</p>
+        <p class="hero-subtitle">Write a letter to Santa—and within the hour, a handwritten reply arrives in <strong>Santa's Mailbox</strong>. Or answer a <strong>free in-app voice call</strong> and chat with Santa in real time!</p>
         <div class="hero-badges" aria-hidden="true">
           <span class="hero-badge">💌 Handwritten reply</span>
-          <span class="hero-badge">📞 Live call with Santa</span>
+          <span class="hero-badge">📞 Free in-app call with Santa</span>
           <span class="hero-badge">⏱️ Within 1 hour</span>
         </div>
       </div>
@@ -95,14 +95,16 @@
                     <input type="radio" name="delivery_type" value="call">
                     <span class="choice-emoji" aria-hidden="true">📞</span>
                     <span class="choice-title">Santa's call</span>
-                    <span class="choice-desc">Santa calls you within 1 hour and you talk with him in real time about your letter!</span>
+                    <span class="choice-desc">Santa calls you right here in the app within 1 hour—<strong>free</strong>! Talk with him in real time about your letter.</span>
                   </label>
                 </div>
                 <p class="limit-notice" id="callLimitNotice">
-                  <span aria-hidden="true">🎅</span> <strong>Please note:</strong> Santa is extra busy getting gifts ready—<strong>only 1 phone call per day</strong> is available for each phone number!
+                  <span class="limit-notice-icon" aria-hidden="true">🎅</span>
+                  <span class="limit-notice-text"><strong>Please note:</strong> Santa is extra busy getting gifts ready—<strong>only 1 phone call per day</strong> is available for each phone number!</span>
                 </p>
                 <p class="limit-warning" id="callUsedWarning" role="status" hidden>
-                  <span aria-hidden="true">📵</span> This phone number has already used its Santa call today. Please try again tomorrow, or choose a letter reply!
+                  <span class="limit-notice-icon" aria-hidden="true">📵</span>
+                  <span class="limit-notice-text">This phone number has already used its Santa call today. Please try again tomorrow, or choose a letter reply!</span>
                 </p>
               </fieldset>
 
@@ -111,7 +113,7 @@
                 <span class="toggle-track" aria-hidden="true"><span class="toggle-thumb"></span></span>
                 <span class="toggle-text">
                   <strong>Demo / test mode</strong>
-                  <span>Skip the 1-hour wait—your reply or call arrives instantly so you can try it right now.</span>
+                  <span>Skip the 1-hour wait—your reply or call arrives instantly so you can try it right now. Demo-mode calls are unlimited!</span>
                 </span>
               </label>
 
@@ -133,7 +135,7 @@
               </li>
               <li>
                 <span class="step-num" aria-hidden="true">2</span>
-                <div><strong>Pick how Santa replies</strong><p>💌 A handwritten letter in Santa's Mailbox, or 📞 a phone call from Santa himself.</p></div>
+                <div><strong>Pick how Santa replies</strong><p>💌 A handwritten letter in Santa's Mailbox, or 📞 a free in-app voice call from Santa himself.</p></div>
               </li>
               <li>
                 <span class="step-num" aria-hidden="true">3</span>
@@ -141,7 +143,7 @@
               </li>
               <li>
                 <span class="step-num" aria-hidden="true">4</span>
-                <div><strong>Read or talk</strong><p>Open Santa's handwritten reply, or answer his call and chat in real time about your letter.</p></div>
+                <div><strong>Read or talk</strong><p>Open Santa's handwritten reply, or answer his free in-app call and chat in real time about your letter.</p></div>
               </li>
             </ol>
             <div class="how-note">
@@ -190,7 +192,7 @@
       <section class="tab-panel" id="tab-call" role="tabpanel" aria-labelledby="tabBtnCall" hidden>
         <div class="card call-card">
           <h2 class="card-title"><span aria-hidden="true">📞</span> Santa's Call</h2>
-          <p class="card-lead" id="callLead">When Santa calls, your phone rings! Answer and talk with Santa in real time about your letter.</p>
+          <p class="card-lead" id="callLead">When Santa calls, the phone rings right here in the app—free! Answer, talk with Santa, and follow along with live captions.</p>
 
           <form id="callForm" class="lookup-form" novalidate>
             <label class="sr-only" for="callPhone">Phone number</label>
@@ -198,7 +200,8 @@
             <button type="submit" class="btn btn-primary">Check My Calls</button>
           </form>
           <p class="limit-notice compact">
-            <span aria-hidden="true">🎅</span> Santa is extra busy getting gifts ready—<strong>only 1 phone call per day</strong> is available for each phone number!
+            <span class="limit-notice-icon" aria-hidden="true">🎅</span>
+            <span class="limit-notice-text">Santa is extra busy getting gifts ready—<strong>only 1 phone call per day</strong> is available for each phone number!</span>
           </p>
           <div class="lookup-error" id="callError" role="alert" hidden></div>
 
@@ -220,8 +223,9 @@
               <li><span aria-hidden="true">📵</span> Only one call per phone number per day—Santa is extra busy getting gifts ready!</li>
             </ul>
             <ul id="callTipsBrowser" hidden>
-              <li><span aria-hidden="true">💬</span> When you answer, Santa talks with you about the letter you wrote.</li>
-              <li><span aria-hidden="true">🎤</span> Tap <strong>Start Talking</strong> to speak with your voice (Chrome, Edge, and Safari work best)—or just type what you want to say.</li>
+              <li><span aria-hidden="true">📱</span> When it's call time, the phone rings right here in the app—no phone charges, it's free!</li>
+              <li><span aria-hidden="true">💬</span> Answer and talk with Santa about the letter you wrote, with optional live captions.</li>
+              <li><span aria-hidden="true">🎤</span> After Santa speaks, just talk—or tap <strong>Tap to speak</strong> / type below. Chrome, Edge, and Safari work best for voice.</li>
               <li><span aria-hidden="true">🔈</span> Santa's voice is read aloud, so turn your volume up!</li>
               <li><span aria-hidden="true">📵</span> Only one call per phone number per day—Santa is extra busy getting gifts ready!</li>
             </ul>
@@ -280,12 +284,13 @@
     <!-- Incoming -->
     <div class="call-screen call-incoming" id="callIncoming">
       <div class="call-aurora" aria-hidden="true"></div>
-      <p class="call-kicker">Incoming call…</p>
+      <p class="call-kicker"><span class="live-dot" aria-hidden="true"></span> Incoming call…</p>
       <div class="caller-avatar" aria-hidden="true"><span>🎅</span></div>
       <h2 class="caller-name">Santa Claus</h2>
-      <p class="caller-sub">North Pole Post Office</p>
+      <p class="caller-sub">North Pole · Free Voice Call</p>
       <p class="incoming-title">Santa is calling you!</p>
       <p class="incoming-child" id="incomingChild"></p>
+      <p class="incoming-hint" id="incomingHint">Tap the green Answer button to talk with Santa right here in the app. It's free!</p>
       <div class="call-actions">
         <button class="call-round-btn decline" id="declineCallBtn" type="button">
           <span class="call-round-icon" aria-hidden="true">📵</span><span>Decline</span>
@@ -303,22 +308,60 @@
           <span class="caller-mini" aria-hidden="true">🎅</span>
           <div class="caller-chip-text">
             <strong>Santa Claus</strong>
-            <span id="callTimer">00:00</span>
+            <span class="call-chip-meta"><span class="live-dot" aria-hidden="true"></span> North Pole · Free Voice Call · <span id="callTimer">00:00</span></span>
           </div>
         </div>
-        <button class="icon-btn" id="muteBtn" type="button" aria-label="Mute Santa's voice" title="Mute Santa's voice">🔊</button>
+        <span class="call-free-badge" aria-hidden="true">FREE</span>
       </div>
-      <div class="call-chat" id="callChat" aria-live="polite"></div>
-      <div class="call-status" id="callStatus" role="status">Connecting to the North Pole…</div>
+
+      <div class="call-stage">
+        <div class="stage-avatar" id="stageAvatar" aria-hidden="true">
+          <span class="stage-avatar-face">🎅</span>
+          <span class="stage-ring stage-ring-1"></span>
+          <span class="stage-ring stage-ring-2"></span>
+        </div>
+        <div class="voice-bars" id="voiceBars" aria-hidden="true">
+          <span></span><span></span><span></span><span></span><span></span>
+        </div>
+        <div class="call-status" id="callStatus" role="status">Connecting to the North Pole…</div>
+      </div>
+
+      <div class="call-captions" id="callCaptions">
+        <div class="live-caption" id="liveCaption" hidden>
+          <span class="live-caption-tag" id="liveCaptionTag">Live Caption</span>
+          <span class="live-caption-text" id="liveCaptionText"></span>
+        </div>
+        <div class="call-chat" id="callChat" aria-live="polite"></div>
+      </div>
+
       <div class="call-controls">
-        <div class="call-control-row">
-          <button class="call-pill-btn mic" id="micBtn" type="button" aria-pressed="false">
-            <span aria-hidden="true">🎤</span><span id="micBtnLabel">Start Talking</span>
+        <div class="call-tool-row">
+          <button class="call-tool-btn" id="muteBtn" type="button" aria-pressed="false">
+            <span class="call-tool-icon" id="muteBtnIcon" aria-hidden="true">🎤</span>
+            <span class="call-tool-label" id="muteBtnLabel">Mute</span>
           </button>
-          <button class="call-pill-btn end" id="endCallBtn" type="button">
-            <span aria-hidden="true">📴</span><span>End Call</span>
+          <button class="call-tool-btn is-on" id="speakerBtn" type="button" aria-pressed="true">
+            <span class="call-tool-icon" id="speakerBtnIcon" aria-hidden="true">🔊</span>
+            <span class="call-tool-label" id="speakerBtnLabel">Speaker</span>
+          </button>
+          <button class="call-tool-btn is-on" id="captionsToggleBtn" type="button" aria-pressed="true">
+            <span class="call-tool-icon cc-icon" aria-hidden="true">CC</span>
+            <span class="call-tool-label">Live Captions</span>
           </button>
         </div>
+
+        <button class="call-talk-btn" id="micBtn" type="button" aria-pressed="false">
+          <span class="call-talk-icon" id="micBtnIcon" aria-hidden="true">🎤</span>
+          <span class="call-talk-text">
+            <strong id="micBtnLabel">Tap to speak</strong>
+            <span id="micBtnHint">Santa will listen after he finishes talking</span>
+          </span>
+        </button>
+
+        <button class="call-end-btn" id="endCallBtn" type="button">
+          <span class="call-end-icon" aria-hidden="true">📴</span><span>End Call</span>
+        </button>
+
         <form class="call-text-form" id="callTextForm">
           <label class="sr-only" for="callTextInput">Type your message to Santa</label>
           <input id="callTextInput" type="text" maxlength="500" placeholder="Or type what you want to say to Santa…" autocomplete="off">
@@ -331,6 +374,7 @@
     <div class="call-screen call-ended" id="callEnded" hidden>
       <div class="ended-badge" aria-hidden="true">✨</div>
       <h2>Call ended</h2>
+      <p class="ended-duration" id="endedDuration" hidden></p>
       <p class="ended-sub" id="endedSub">Thank you for talking with Santa!</p>
       <div class="ended-transcript" id="endedTranscript"></div>
       <button class="btn btn-primary" id="closeCallBtn" type="button">Close</button>

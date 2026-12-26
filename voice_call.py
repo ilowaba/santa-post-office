@@ -1,10 +1,19 @@
-"""Twilio Voice integration for real Santa phone calls (English, en-US).
+"""Twilio Voice integration for real PSTN Santa phone calls (English, en-US).
 
-When TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN and TWILIO_PHONE_NUMBER are set,
-due "call" letters are dialled with the Twilio REST API. Twilio then fetches
-the TwiML webhooks in ``app.py`` (/api/twilio/voice, /api/twilio/gather,
-/api/twilio/status), which run a turn-by-turn spoken conversation with the
-child using ``santa_ai.chat_reply``.
+The free **in-app voice call** (browser microphone + speech synthesis, see
+``static/app.js`` and the ``/api/call/*`` routes in ``app.py``) is the default
+Santa call experience and needs no phone network or paid minutes.
+
+Twilio PSTN calling is an *opt-in* extra: it only switches on when BOTH the
+credentials (TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, TWILIO_PHONE_NUMBER) are
+present AND ``ENABLE_TWILIO_PSTN=true`` is set explicitly. Credentials that
+merely happen to sit in the host's environment (for example on Render) never
+turn paid phone calls on by themselves.
+
+When PSTN calling is enabled, due "call" letters are dialled with the Twilio
+REST API. Twilio then fetches the TwiML webhooks in ``app.py``
+(/api/twilio/voice, /api/twilio/gather, /api/twilio/status), which run a
+turn-by-turn spoken conversation with the child using ``santa_ai.chat_reply``.
 
 No Twilio SDK is required—only the Python standard library.
 """
@@ -29,10 +38,27 @@ def _env(name: str, default: str = "") -> str:
 
 
 def twilio_configured() -> bool:
+    """True when Twilio credentials are present in the environment."""
     return all(
         _env(key)
         for key in ("TWILIO_ACCOUNT_SID", "TWILIO_AUTH_TOKEN", "TWILIO_PHONE_NUMBER")
     )
+
+
+def pstn_enabled() -> bool:
+    """True only when real Twilio phone calls are explicitly switched on.
+
+    The free in-app voice call is always the default. ``ENABLE_TWILIO_PSTN``
+    must be set to true/1/yes/on *and* the Twilio credentials must exist;
+    otherwise every Santa call stays in the app (no paid minutes, no PSTN).
+    """
+    flag = _env("ENABLE_TWILIO_PSTN", "false").lower()
+    return flag in ("1", "true", "yes", "on") and twilio_configured()
+
+
+def call_mode() -> str:
+    """'phone' when PSTN calling is explicitly enabled, otherwise 'in_app'."""
+    return "phone" if pstn_enabled() else "in_app"
 
 
 def voice_name() -> str:
